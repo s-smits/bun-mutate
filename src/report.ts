@@ -147,7 +147,7 @@ export const survivorLineCount = (entries: readonly SurvivorEntry[]): number =>
 /** How to resolve a survivor given the suites that ran with it active. */
 export function routeOf(reached: readonly string[]): string {
   if (reached.length === 0) {
-    return "no suite reaches its line: delete it, or reach it through an end-to-end entry point";
+    return "no test runs its line: cover it, delete it if nothing calls it, or answer it";
   }
   const named = reached.slice(0, 3).map((suite) => `\`${suite}\``);
   const more = reached.length > 3 ? ` and ${String(reached.length - 3)} more` : "";
@@ -231,7 +231,8 @@ export interface MarkdownReport {
   readonly open: number;
   readonly unread: number;
   readonly score: number | null;
-  readonly clusters: readonly string[];
+  /** Each open survivor line with how to resolve it, then how to answer survivors and rerun unread mutants. */
+  readonly steps: readonly string[];
   /** Current IDs of the unanswered survivors and unread mutants, for `--only`. */
   readonly recheckIds: readonly string[];
   /** Answers no survivor of a fully mutated file matches any more (listed with `listStale`). */
@@ -265,7 +266,6 @@ export function buildMarkdownReport(opts: {
       ? [...answered].flatMap(([key, { file }]) => (mutated.has(file) && !live.has(key) ? [key] : []))
       : [];
   const lapsed = lapsedAnswers(opts.root, answered);
-  const clusters = formatSurvivorClusters(entries);
   const counts = (group: readonly ResultRow[]) =>
     (["killed", "survived", "unread"] as const).map((kind) => group.filter((row) => verdictOf(row.killed) === kind).length);
   const lines = [
@@ -279,6 +279,17 @@ export function buildMarkdownReport(opts: {
     lines.push(`| \`${file}\` | ${String(k)} | ${String(s)} | ${String(u)} | ${formatScore(k, s)} | ${suitesInGroup(group)} |`);
   }
   const [killed = 0, survived = 0, unread = 0] = counts(rows);
+  const steps = formatSurvivorClusters(entries);
+  if (entries.length > 0) {
+    steps.push(
+      "Answer a survivor no test should catch with a tab-separated row in the ledger (`answered-survivors.tsv`, or `--answers`): path, label (or `*` for the whole line), source line, kind (`equivalent`, `presentation` or `unit-only`) and a reason a reviewer can check.",
+    );
+  }
+  if (unread > 0) {
+    steps.push(
+      `Unread: ${String(unread)} mutant(s) timed out or crashed, so they have no verdict; rerun them with \`--recheck <results.jsonl>\`, raising \`--timeout\` if they hang.`,
+    );
+  }
   lines.push("");
   for (const [file, n] of opts.untested ?? []) lines.push(`No nearby test: \`${file}\` (${String(n)} mutants)`);
   lines.push(
@@ -291,7 +302,7 @@ export function buildMarkdownReport(opts: {
   if (opts.idsFile !== null && opts.idsFile !== undefined && recheckIds.length > 0) {
     lines.push(`Recheck IDs (\`bun-mutate run --only\`): \`${opts.idsFile}\``);
   }
-  lines.push(...clusters);
+  lines.push(...steps);
   return {
     markdown: `${lines.join("\n")}\n`,
     killed,
@@ -299,7 +310,7 @@ export function buildMarkdownReport(opts: {
     open: entries.length,
     unread,
     score: mutationScore(killed, survived),
-    clusters,
+    steps,
     recheckIds,
     stale,
     lapsed,

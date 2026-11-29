@@ -46,7 +46,7 @@ Options:
   --suites <json>          Explicit JSON map of { suiteName: ["path/to/test.ts"] }
   --only <file>            Newline-separated mutant IDs to run (warns on stale offsets)
   --recheck <jsonl>        Rerun an earlier run's unanswered survivors and unread mutants at this tree
-  -j, --jobs, --concurrency <n>  Parallel worker count (default: min(8, CPU cores))
+  -j, --jobs, --concurrency <n>  Parallel worker count (default: half the CPU cores, at most 8)
   --timeout <s>            Per-mutant/suite wall timeout cap in seconds (default: 300)
   --all                    Run every suite even after a kill (default stops at first kill)
   --no-prune               Run every suite on every mutant, not only suites whose coverage reaches its line
@@ -508,9 +508,7 @@ async function handleRun(
     console.log(
       `${String(summary.run)} mutants run in ${elapsedSec}s (${String(summary.heldBefore)} held before): ${String(report.killed)} killed, ${String(report.survived)} survived, ${String(report.unread)} unread (${formatScore(report.killed, report.survived)})`,
     );
-    if (report.clusters.length > 0) {
-      for (const line of report.clusters) console.log(line);
-    }
+    for (const line of report.steps) console.log(line);
     if (wroteIds) console.log(`survivor IDs: ${idsFile}`);
     for (const [file, count] of untested) {
       console.error(`no nearby test: ${file} (${String(count)} mutants)`);

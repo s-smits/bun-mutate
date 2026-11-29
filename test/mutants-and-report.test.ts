@@ -191,12 +191,13 @@ describe("verdictOf and reporting", () => {
       writeFileSync(ledger, `${answer("*", guard, "equivalent")}\n`);
       const wild = buildMarkdownReport({ root: dir, heading: "# Test", rows, answered: readAnswers(ledger) });
       expect([wild.open, wild.recheckIds, wild.lapsed]).toEqual([1, ["a.ts:65:> -> >="], []]);
-      expect(md.clusters).toEqual([
+      expect(md.steps.slice(0, 4)).toEqual([
         "- `a.ts:2  [1: delete if]  if (x < 0) return 0;`",
         "  ran under `u`: assert it through one of these tests, or answer it",
         "- `a.ts:3  [1: > -> >=]  return x > 1 ? x : 1;`",
-        "  no suite reaches its line: delete it, or reach it through an end-to-end entry point",
+        "  no test runs its line: cover it, delete it if nothing calls it, or answer it",
       ]);
+      expect(md.steps[4]).toStartWith("Answer a survivor no test should catch");
       expect(routeOf(["a", "b", "c", "d"])).toStartWith("ran under `a`, `b`, `c` and 1 more:");
       expect(formatSurvivorClusters(survivorEntries(rows.map(({ reached: _, ...row }) => row)))).toHaveLength(2);
 
