@@ -5,35 +5,24 @@ export {
   discoverSourceFiles,
   discoverSourceRoots,
   discoverTestFiles,
-  FS_WRITE_RE,
-  IMPURE_SUITE_RE,
   isSourceFile,
   isTestFile,
   loadRepoAliases,
-  SCHEMATA_BLOCK_RE,
-  STATEFUL_SUITE_RE,
   SUBPROCESS_RE,
   suiteNameForPath,
   type RepoAliases,
   type TestIndex,
 } from "./discover.ts";
 export {
-  canCombineSuites,
   cloneTree,
-  combinedTimeoutSeconds,
   killsOf,
   linkModules,
-  loadCachedDurations,
-  measureCoverage,
-  parseMultiFileBail,
-  qualifySuites,
-  qualifySuiteWithPruning,
+  qualify,
   spawnsSubprocess,
   suiteTimeoutSeconds,
-  type CoverageResult,
   type KillOutcome,
-  type LazyQualificationResult,
   type LocalWorker,
+  type Qualification,
 } from "./exec.ts";
 export {
   changedLinesInDiff,
@@ -43,7 +32,6 @@ export {
   resolveDiffRef,
 } from "./git.ts";
 export { applyMutant, mutantsFromSource, mutantsOf } from "./mutants.ts";
-export { orderActiveByEfficiency, runLocalPool, type PoolTask } from "./pool.ts";
 export {
   buildMarkdownReport,
   classifyRow,
@@ -51,9 +39,15 @@ export {
   formatScore,
   formatSurvivorClusters,
   readAnswers,
+  readAtTree,
+  isAnswered,
+  lapsedAnswers,
+  type Answer,
+  type Answers,
+  type MarkdownReport,
+  type TreeReading,
   routeOf,
   ANSWER_KINDS,
-  freshSurvivors,
   mutationScore,
   recheckIdsOf,
   recheckTargets,
@@ -70,18 +64,7 @@ export {
   type RunSummary,
   type StaleOnlyWarning,
 } from "./runner.ts";
-export {
-  buildSchemaSource,
-  buildTraceSource,
-  classifySchemataSuite,
-  isSchemataSuite,
-  screenFileWithSchemata,
-  type SchemataResult,
-  type SuiteProfile,
-} from "./schemata.ts";
 export type {
-  BatchPlan,
-  KillMode,
   Mutant,
   ResultRow,
   TargetSpec,

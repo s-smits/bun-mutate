@@ -2,18 +2,11 @@
 
 Fast, zero-config mutation testing for Bun and TypeScript.
 
-`bun-mutate` generates TypeScript AST mutants, selects relevant tests via runtime import-hop analysis, and runs a hybrid engine: **in-process mutant schemata** for pure and stateful `bun:test` suites, falling back automatically to an **isolated clone pool** for subprocess-spawning suites, unencoded sites, and timeouts.
+`bun-mutate` generates TypeScript AST mutants, selects relevant tests via runtime import-hop analysis, and runs each mutant's suites in order, one bailing `bun test` each, in a per-worker copy of the tree.
 
-## Performance on a Real Codebase ([s-smits/anabasis](https://github.com/s-smits/anabasis))
+## Why One Process per Suite
 
-Measured zero-config on a 12-core Apple Silicon laptop against [s-smits/anabasis](https://github.com/s-smits/anabasis) (467 TypeScript source files, 161 test files, `#` subpath imports, mixed pure unit, stateful filesystem, and subprocess integration suites):
-
-| Workload | Scope | Time | Notes |
-| --- | --- | --- | --- |
-| **End-to-end kernel suite** (`compare.ts`, `reports.ts`, `scheduler.ts`, `climb.ts`) | **1,205 mutants**, 26 suites (`--jobs 5`, shared host) | **20m 07s** | **976/1,205 (81.0%)** settled in-process (`7m 14s`); **988 killed / 210 survived / 7 unread (82.5%)**; **1,205/1,205** exact parity |
-| Pure-suite modules (`prompt.ts`, `names.ts`) | 49 mutants, 2 suites (`--jobs 12`) | **1.2 s** | **40.8 mutants/s** (46/49 settled in-process in 0.7 s) |
-| Stateful isolated suite (`seat-fork.ts`) | 140 mutants, 1 suite (`--jobs 12`) | **10.5 s** | **13.3 mutants/s** across APFS CoW clones + LCOV pruning |
-| Whole-repo AST scan & test index | 467 source files (44,147 mutants), 161 test files | **0.79 s** | Auto-discovered roots, transpiled runtime edges, `#` & `tsconfig` aliases |
+Earlier versions also ran an in-process schemata engine (one meta-mutant module per file, with `bun:test` shims), combined several suites into one bailing run with bisection to blame the kill, cached coverage across runs, and instrumented sources to trace reachability through child processes. On [s-smits/anabasis](https://github.com/s-smits/anabasis), the same simplification of that repository's own mutation tool gave the same killed, survived or unread verdict for 510 of 510 mutants over four owners, and took 346–387 s against 380–439 s for the hybrid engine. A suite that loads in a few hundred milliseconds leaves little for in-process tricks to save, while every trick carries its own failure modes (state leaking between mutants, a blamed kill that needs re-running, a stale cache). This version keeps the one mechanism and about 2,400 fewer lines.
 
 ## Quickstart
 
@@ -26,8 +19,10 @@ bun run src/cli.ts diff
 # Or once installed on PATH / linked as a bin:
 bun-mutate diff
 bun-mutate run src/math.ts
+bun-mutate run src/math.ts:40-60     # one line range
 bun-mutate list --diff
 bun-mutate run --recheck .bun-mutate/run-worktree/results.jsonl
+bun-mutate report                    # every run so far, read at the current tree
 ```
 
 ## Zero-Config Repository Inference
@@ -38,40 +33,27 @@ bun-mutate run --recheck .bun-mutate/run-worktree/results.jsonl
 
 ## How the Engine Works
 
-### In-Process Mutant Schemata
-
-Runs single-file `bun:test` suites (both pure and stateful) without per-mutant process spawns:
-
-- **Linear-size AST meta-mutant:** encodes operators, negations, literals, `if` statements, `?:` conditionals, and precedence-safe short-circuit chains (`&&`, `||`, `??` via thunks) into one module, excluding top-level initialisers and regrouping chains so semantics match plain text edits.
-- **Full `bun:test` compatibility & isolation:** shims `beforeAll`/`afterAll`/`beforeEach`/`afterEach`, `.each`/`.skip`/`.todo`/`.if`/`.skipIf`/`.todoIf`/`.failing`, `spyOn`/`mock`/`jest`, and restores `process.env` and mocks between mutants. Pure suites run in-place with zero clones; filesystem-writing stateful suites lazily reuse CoW clones.
-- **Per-test probing & hot re-import:** a 1× probe records exact per-test and import-time reachability, settles uncovered mutants in `0 ms`, and uses query-string re-import for import-time hits or order-dependent stateful suites.
-- **Fail-closed safety:** an external `SIGKILL` watchdog hands hangs to isolated execution, and every kill re-runs unmutated to detect cross-mutant state leakage.
-
-### Isolated Clone Pool
-
-Handles subprocess-spawning suites, unencoded sites, and schemata handoffs:
-
-- **Fast clones:** APFS Copy-on-Write (`cp -cRp`) on macOS and hardlinks (`cp -al`) on Linux, skipping gitignored directories and symlinking `node_modules`.
-- **Lazy LCOV & subprocess reachability pruning:** collects LCOV coverage for non-subprocess suites and runs one source-instrumented baseline pass across parent + child processes for subprocess suites (failing closed to unpruned baseline on any error).
-- **Lead-first + wave-chunked `--bail`:** runs the highest-efficiency suite first, chunks remaining suites into duration-bounded `bun test --bail` waves so large suite sets do not overflow combined timeouts, and re-verifies blamed kills solo.
-- **Resilient baseline qualification:** scales combined qualification timeouts by suite count, bisects failing groups in `O(log N)` steps, and retries transient parallel-load refusals once before isolating the failing suite.
+- **Clones:** each worker copies the tree with APFS copy-on-write (`cp -cRp`) on macOS or hardlinks (`cp -al`) on Linux, or from the git index with object alternates, skipping ignored directories and symlinking `node_modules`. Mutated files are unlinked before writing, so a hardlinked clone never changes the workspace.
+- **Suites in order:** a mutant runs its suites in the order test selection ranked them (direct importers first, then pure before stateful before subprocess suites), and stops at the first kill unless `--all` is given. Each row is appended as soon as the mutant settles, so an interrupted run resumes where it stopped.
+- **Lazy baseline:** a suite runs unmutated the first time any mutant needs it. A suite failing there is skipped with a warning, and mutants that reach it stay unrun; one slower retry keeps a timeout under load from passing for a broken suite.
+- **Coverage pruning:** when the suite and its test helpers start no process, that baseline run records LCOV, and a mutant on a line the suite loads but never runs reads `false` for it without running. Suites that start processes run on every mutant. `--no-prune` runs every suite everywhere.
+- **Watchdog:** each run has a timeout scaled from its baseline duration, and a hang is killed by process group and reads `unread`.
 
 ## CLI Reference
 
 | Command / Flag | Description |
 | --- | --- |
 | `bun-mutate diff [base]` | Mutate changed lines since `[base]`. Exits `3` on unanswered survivors, unread mutants, or untested changed files. |
-| `bun-mutate run [files...]` | Mutate specified files or all discovered source files. |
+| `bun-mutate run [files...]` | Mutate specified files or all discovered source files. A file may name a line range: `src/a.ts:40-60` or `src/a.ts:42`. |
 | `bun-mutate list [files...]` | Print per-file mutant counts (supports `--diff [base]`). |
-| `bun-mutate report <jsonl...>` | Print per-file `killed / survived / unread` table and clustered `file:line` survivors. |
+| `bun-mutate report [jsonl...]` | Read the given runs, or every `.bun-mutate/*/results.jsonl` oldest first, at the current tree; print the per-file table and clustered `file:line` survivors. Exits `3` while unanswered survivors, unread mutants or lapsed answers remain. |
 | `--root <dir>` | Repository root (default: current working directory). |
 | `--diff [ref]` | Restrict mutants to lines changed since `<ref>`. |
 | `--out <jsonl>` / `--out-dir <dir>` | Resume-safe JSONL output (`results.jsonl`, `report.md`, `survivors.ids.txt`). |
 | `--suites <json>` / `--only <file>` | Explicit suite map or mutant ID filter (warns on stale byte offsets). |
 | `-j, --jobs <n>` / `--timeout <s>` | Parallel worker cap (`min(8, cores)`) and per-suite timeout cap (`300s`). |
-| `--all` / `--no-prune` / `--no-schemata` | Disable stop-at-kill, coverage pruning, or in-process schemata. |
+| `--all` / `--no-prune` | Disable stop-at-kill or coverage pruning. |
 | `--no-typecheck` | Leave survivors unscreened by `tsc`. |
-| `--cov-cache <dir>` / `--clones <prefix>` | Reuse mtime-validated coverage caches or clean clone directories. |
 | `--depth <n\|all>` / `--until <ISO\|HH:MM>` | Import-hop depth (default `all`, every test that reaches the file; `1` = direct importers + transitive fallback) and graceful deadline. |
 | `--old <suite>` / `--survivors` / `-q` | Compare against a baseline suite, list survivor/unread IDs, or quiet progress. |
 | `--recheck <jsonl>` | Rerun an earlier run's unanswered survivors and unread mutants at the current tree, re-anchored by source line and operator; exits `3` while any remain. |
@@ -84,7 +66,7 @@ Handles subprocess-spawning suites, unencoded sites, and schemata handoffs:
 - **Clustered triage:** survivors group by `file:line` with operator counts and source snippets. Each result row records the suites that ran with its mutant active (`reached`; the rest skipped it because their coverage never reaches the line), and each cluster names them: a line some suite runs wants an assertion in one of them, and a line no suite reaches is a deletion candidate or wants an end-to-end entry point.
 - **Baseline retry:** a suite that fails unmutated under parallel load gets one retry at one worker and twice its wall before it is skipped.
 - **Rows carry their source line:** each result row records the trimmed line its mutant sat on, so the report, the ledger and `--recheck` read the line as it was when the mutant ran, not whatever sits at that line number after later edits.
-- **Typecheck screen:** when the root has `tsconfig.json` and `node_modules/typescript`, every survivor is screened once more through `tsc --noEmit` (incremental, in one clone) and recorded as killed under `typecheck` when its mutated tree fails to compile, as a removed narrowing guard does. Unused and unreachable diagnostics (`TS6133`, `TS6196`, `TS7027` and their kin) do not count, since they flag dead code a mutant left behind rather than a change in behaviour. If the unmutated tree already fails `tsc`, survivors stay unscreened. Library callers opt in with `typecheck: true`; the CLI screens by default.
+- **Typecheck screen:** when the root has `tsconfig.json` and `node_modules/typescript`, every survivor is screened once more through `tsc --noEmit` (incremental, in its worker's clone, as soon as it survives) and recorded as killed under `typecheck` when its mutated tree fails to compile, as a removed narrowing guard does. Unused and unreachable diagnostics (`TS6133`, `TS6196`, `TS7027` and their kin) do not count, since they flag dead code a mutant left behind rather than a change in behaviour. If the unmutated tree already fails `tsc`, survivors stay unscreened. Library callers opt in with `typecheck: true`; the CLI screens by default.
 - **Awake for the run:** on macOS the run holds an idle-sleep assertion (`caffeinate -i -w <pid>`) until it exits. A closed lid on battery still sleeps the machine; mutants it interrupts read as unread, never as kills, and `--recheck` reruns them.
 
 ## Triaging Survivors (Simplify Before Testing)
@@ -99,6 +81,8 @@ Treat a mutation sweep as both a **production and test simplification pass**, no
 ### Rechecking After Edits
 
 A survivor is pinned by a test edit, which a `--diff` run never revisits, since `--diff` mutates changed source lines only. Mutant IDs are byte offsets, so `--only` goes stale as soon as anything above the line moves. `--recheck <results.jsonl>` takes the earlier run's survivors and unread mutants, finds each at the current tree by its recorded source line and operator (nearest its old line), and runs only those, writing fresh results to `.bun-mutate/recheck-<head>/`. Rows whose line was since changed or deleted are counted as gone; a `--diff` against the earlier run's commit mutates their new text. Answered survivors are skipped.
+
+`report` reads runs the same way. Each row anchors to the current mutant with its operator on a line with its text, and rows from several runs layer in the order given: a later verdict replaces an earlier one, and a kill stands until its line changes. So `bun-mutate report` with no arguments answers one question for the whole tree, whatever mix of full runs, diffs and rechecks produced the rows: is anything still open? Results from lines since edited drop out as gone instead of passing as survivors the ledger answers.
 
 ```sh
 bun-mutate diff main                                   # survivors on changed lines
@@ -124,7 +108,7 @@ Some survivors are not worth a test. Record each in `answered-survivors.tsv` at 
 - `presentation`: it changes only printed wording or layout;
 - `unit-only`: it sits on a guard worth keeping that no table, property check or end-to-end flow can reach, so only a narrow unit test with stubs could kill it.
 
-The reason must be a sentence a reviewer can check. Answered survivors drop out of the report's clusters, the recheck IDs and the exit code, while the totals still count them. Rows match by source text, so line shifts keep an answer and any edit to the line retires it. A full `run` (no explicit files, no `--diff`) lists answers that no longer match a survivor in a mutated file, so the ledger stays current.
+The reason must be a sentence a reviewer can check. Answered survivors drop out of the report's clusters, the recheck IDs and the exit code, while the totals still count them. Rows match by source text, so line shifts keep an answer and any edit to the line retires it. A `*` label answers every survivor on the line, for a logging or wording line where each operator has the same reason. An answer whose line no longer exists in its file is lapsed: every report lists it, and it fails `report`, `diff` and `--recheck` until the row is deleted. A full `run` (no explicit files, no `--diff`) also lists answers whose line still exists but no longer carries a survivor.
 
 ## Agent Skill
 

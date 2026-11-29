@@ -2,18 +2,16 @@ import { describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { chunkSuites, linkModules } from "../src/exec.ts";
+import { linkModules } from "../src/exec.ts";
 import { drainProcess } from "../src/proc.ts";
 import {
-  measureCoverage,
-  parseMultiFileBail,
   rowsOf,
   runMutationSpecs,
   spawnsSubprocess,
   verdictOf,
 } from "../src/index.ts";
 
-describe("Mode 2 process-isolated pool and execution invariants", () => {
+describe("process-isolated execution", () => {
   it("reads a suite's output when it exits leaving a child that holds its pipes open", async () => {
     const run = Bun.spawn(["sh", "-c", "sleep 60 & echo 1 fail; exit 1"], {
       stdout: "pipe",
@@ -26,30 +24,7 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
-  it("parses multi-file --bail output accurately", () => {
-    const suites = new Map<string, readonly string[]>([
-      ["s1", ["test/s1.test.ts"]],
-      ["s2", ["test/s2.test.ts"]],
-      ["s3", ["test/s3.test.ts"]],
-    ]);
-    const said = [
-      "test/s1.test.ts:",
-      "(pass) first",
-      "test/s2.test.ts:",
-      "(fail) second",
-      "Bailed out after 1 failure",
-      " 1 pass",
-      " 1 fail",
-    ].join("\n");
-    const parsed = parseMultiFileBail(["s1", "s2", "s3"], suites, {
-      said,
-      code: 1,
-      signalled: false,
-    });
-    expect(parsed).toEqual({ s1: false, s2: true, s3: null });
-  });
-
-  it("handles lead-first + combined --bail kills and resumes from existing JSONL", async () => {
+  it("kills across suites in order, stopping at the first kill, and resumes from existing JSONL", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bm-bail-"));
     try {
       mkdirSync(join(dir, "src"), { recursive: true });
@@ -84,7 +59,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
       const first = await runMutationSpecs({
         root: dir,
         specs: [{ file: "src/ops.ts", out: outPath, suites }],
-        schemata: false,
         prune: false,
         stopAtKill: true,
         concurrency: 2,
@@ -98,7 +72,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
       const second = await runMutationSpecs({
         root: dir,
         specs: [{ file: "src/ops.ts", out: outPath, suites }],
-        schemata: false,
         prune: false,
       });
       expect(second.run).toBe(0);
@@ -109,7 +82,33 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
     }
   });
 
-  it("marks Mode 2 infinite-loop hangs as unread via SIGKILL watchdog", async () => {
+  it("prunes an in-process suite from mutants on lines its LCOV shows it never runs, with unchanged verdicts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bm-lcov-"));
+    try {
+      writeFileSync(
+        join(dir, "two.ts"),
+        "export function used(x: number): number {\n  return x > 1 ? 2 : 3;\n}\nexport function dead(x: number): number {\n  const y = x * 2;\n  if (y < 1) return 4;\n  return y + 5;\n}\n",
+      );
+      writeFileSync(
+        join(dir, "two.test.ts"),
+        'import { expect, it } from "bun:test";\nimport { used } from "./two.ts";\nit("used", () => expect([used(2), used(1)]).toEqual([2, 3]));\n',
+      );
+      const spec = (out: string) => ({ file: "two.ts", out: join(dir, out), suites: { two: ["two.test.ts"] } });
+      const pruned = await runMutationSpecs({ root: dir, specs: [spec("p.jsonl")], prune: true, typecheck: false });
+      const unpruned = await runMutationSpecs({ root: dir, specs: [spec("u.jsonl")], prune: false, typecheck: false });
+      const verdicts = (rows: typeof pruned.rows) => rows.map((r) => [r.id, verdictOf(r.killed)]).toSorted();
+      expect(verdicts(pruned.rows)).toEqual(verdicts(unpruned.rows));
+      // Bun's LCOV marks lines 5 and 6 unrun; the block's last line carries no line record, so it still runs.
+      const dead = pruned.rows.filter((r) => r.line === 5 || r.line === 6);
+      expect(dead.length).toBeGreaterThan(0);
+      expect(dead.every((r) => r.reached?.length === 0 && verdictOf(r.killed) === "survived")).toBe(true);
+      expect(unpruned.rows.filter((r) => r.line === 5 || r.line === 6).every((r) => r.reached?.includes("two") === true)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks infinite-loop hangs as unread via SIGKILL watchdog", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bm-m2-hang-"));
     try {
       writeFileSync(
@@ -132,7 +131,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
       const res = await runMutationSpecs({
         root: dir,
         specs: [{ file: "spin.ts", out: join(dir, "out.jsonl"), suites: { spin: ["spin.test.ts"] } }],
-        schemata: false,
         prune: false,
         timeoutSeconds: 3,
       });
@@ -161,7 +159,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
       const res = await runMutationSpecs({
         root: dir,
         specs: [{ file: "a.ts", out: join(dir, "out.jsonl"), suites: { bad: ["bad.test.ts"] } }],
-        schemata: true,
         prune: true,
       });
       expect(res.refused).toContain('baseline suite "bad" did not pass unmutated');
@@ -202,7 +199,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
             },
           },
         ],
-        schemata: false,
         prune: false,
         stopAtKill: true,
       });
@@ -212,7 +208,7 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
     }
   });
 
-  it("skips LCOV pruning for subprocess-spawning suites while caching pass and duration", async () => {
+  it("runs a subprocess-spawning suite on every mutant instead of pruning by its LCOV", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bm-subproc-"));
     try {
       mkdirSync(join(dir, "src"), { recursive: true });
@@ -245,20 +241,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
 
       expect(spawnsSubprocess(dir, ["test/cli-target.test.ts"])).toBe(true);
 
-      const cacheDir = join(dir, "cov-cache");
-      const cov = await measureCoverage(
-        dir,
-        new Map([["cli", ["test/cli-target.test.ts"]]]),
-        ["src/cli-target.ts"],
-        { seconds: 30, cacheDir },
-      );
-      // Baseline passed & duration cached, and NO lines marked uncovered (LCOV skipped for subprocess suite)
-      expect(cov.passed.has("cli")).toBe(true);
-      expect(cov.durations.get("cli")).toBeGreaterThan(0);
-      expect(cov.uncovered.size).toBe(0);
-      expect(existsSync(join(cacheDir, "cli.ok"))).toBe(true);
-      expect(existsSync(join(cacheDir, "cli.lcov"))).toBe(false);
-
       // Running full engine with pruning enabled MUST NOT prune the subprocess suite — all mutants get killed!
       const res = await runMutationSpecs({
         root: dir,
@@ -270,72 +252,15 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
           },
         ],
         prune: true,
-        covCache: cacheDir,
       });
       expect(res.refused).toBeNull();
       expect(res.rows.length).toBeGreaterThanOrEqual(5);
       // Verify the `x > 10`, `x + 1`, `x - 1` mutants were all killed by the subprocess test
       const killed = res.rows.filter((r) => verdictOf(r.killed) === "killed");
       expect(killed.length).toBeGreaterThanOrEqual(5);
+      expect(res.rows.every((r) => r.reached?.includes("cli") === true || verdictOf(r.killed) === "killed")).toBe(true);
       // Source file in original repo must remain untouched
       expect(readFileSync(join(dir, "src", "cli-target.ts"), "utf8")).toContain("if (x > 10) return x + 1;");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("prunes unreached mutants in subprocess suites via source-instrumented reachability while keeping reached kills", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "bm-subtrace-"));
-    try {
-      mkdirSync(join(dir, "src"), { recursive: true });
-      mkdirSync(join(dir, "test"), { recursive: true });
-      writeFileSync(
-        join(dir, "src", "cli-two.ts"),
-        [
-          "export function used(x: number): number { return x > 10 ? x + 1 : x - 1; }",
-          "export function dead(x: number): number { return x < 0 ? x + 5 : x - 5; }",
-          'if (import.meta.main) console.log(String(used(Number(Bun.argv[2] ?? "0"))));',
-        ].join("\n") + "\n",
-      );
-      writeFileSync(
-        join(dir, "test", "cli-two.test.ts"),
-        [
-          'import { expect, it } from "bun:test";',
-          'import { join } from "node:path";',
-          "const target = join(import.meta.dir, '..', 'src', 'cli-two.ts');",
-          'it("exercises used() via child process only", () => {',
-          '  const a = Bun.spawnSync([process.execPath, target, "11"], { stdout: "pipe" });',
-          '  const b = Bun.spawnSync([process.execPath, target, "10"], { stdout: "pipe" });',
-          '  expect(new TextDecoder().decode(a.stdout).trim()).toBe("12");',
-          '  expect(new TextDecoder().decode(b.stdout).trim()).toBe("9");',
-          "});",
-        ].join("\n") + "\n",
-      );
-
-      const suites = { cli: ["test/cli-two.test.ts"] };
-      const pruned = await runMutationSpecs({
-        root: dir,
-        specs: [{ file: "src/cli-two.ts", out: join(dir, "pruned.jsonl"), suites }],
-        prune: true,
-        concurrency: 2,
-      });
-      const unpruned = await runMutationSpecs({
-        root: dir,
-        specs: [{ file: "src/cli-two.ts", out: join(dir, "unpruned.jsonl"), suites }],
-        prune: false,
-        concurrency: 2,
-      });
-      expect(pruned.refused).toBeNull();
-      expect(unpruned.refused).toBeNull();
-      const mapP = new Map(pruned.rows.map((r) => [r.id, verdictOf(r.killed)]));
-      const mapU = new Map(unpruned.rows.map((r) => [r.id, verdictOf(r.killed)]));
-      expect(mapP.size).toBe(mapU.size);
-      for (const [id, v] of mapU) {
-        expect(mapP.get(id), `subprocess trace parity mismatch for ${id}`).toBe(v);
-      }
-      // Line 1 (`used`) mutants are killed, line 2 (`dead`) mutants survive
-      expect(pruned.rows.filter((r) => r.line === 1).every((r) => verdictOf(r.killed) === "killed")).toBe(true);
-      expect(pruned.rows.filter((r) => r.line === 2).every((r) => verdictOf(r.killed) === "survived")).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -389,11 +314,10 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
           },
         ],
         prune: true,
-        schemata: true,
       });
       expect(res.refused).toBeNull();
       // The `cliOnly` line-2 mutants (`> -> >=`, `5 -> 6`, `1 -> 2`, `0 -> 1`) are ONLY executed in the child process.
-      // Because test/helpers/run-cli.ts is detected as a subprocess helper, Stage 1 skips it and Stage 2 skips LCOV pruning!
+      // test/helpers/run-cli.ts starts a process, so the suite records no LCOV and runs on every mutant.
       const cliLineMutants = res.rows.filter((r) => r.line === 2);
       expect(cliLineMutants.length).toBeGreaterThanOrEqual(3);
       expect(cliLineMutants.every((r) => verdictOf(r.killed) === "killed")).toBe(true);
@@ -433,7 +357,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
           },
         ],
         prune: true,
-        schemata: false,
         warn: (msg) => warnings.push(msg),
       });
       expect(res.refused).toContain('baseline suite "bad"');
@@ -464,7 +387,6 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
           },
         ],
         prune: false,
-        schemata: false,
         stopAtKill: true,
         deadlineMs: Date.now() + 15_000,
       });
@@ -490,33 +412,5 @@ describe("Mode 2 process-isolated pool and execution invariants", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("chunks combined rest suites by duration budget and count cap so large suite sets do not overflow combined timeouts", () => {
-    const durations = new Map<string, number>([
-      ["s1", 6000],
-      ["s2", 6000],
-      ["s3", 6000],
-      ["s4", 15_000],
-      ["s5", 2000],
-    ]);
-    // capSeconds = 30 -> budgetMs = 10_000: [s1], [s2], [s3], [s4], [s5]
-    expect(chunkSuites(["s1", "s2", "s3", "s4", "s5"], durations, 30)).toEqual([
-      ["s1"],
-      ["s2"],
-      ["s3"],
-      ["s4"],
-      ["s5"],
-    ]);
-    // capSeconds = 60 -> budgetMs = 20_000: [s1, s2, s3] (18s), [s4, s5] (17s)
-    expect(chunkSuites(["s1", "s2", "s3", "s4", "s5"], durations, 60)).toEqual([
-      ["s1", "s2", "s3"],
-      ["s4", "s5"],
-    ]);
-    // Count cap of 10 splits fast suites even when under duration budget
-    const twelve = Array.from({ length: 12 }, (_, i) => `f${String(i)}`);
-    const fastDurs = new Map(twelve.map((name) => [name, 100]));
-    const waves = chunkSuites(twelve, fastDurs, 120);
-    expect(waves.map((w) => w.length)).toEqual([10, 2]);
   });
 });

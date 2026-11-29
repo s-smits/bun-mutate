@@ -28,31 +28,6 @@ export function killProcessGroup(child: KillableProc, signal: NodeJS.Signals): v
   }
 }
 
-export async function settleProcs(procs: ReadonlySet<KillableProc>, graceMs: number): Promise<void> {
-  if (procs.size === 0) return;
-  for (const proc of procs) killProcessGroup(proc, "SIGTERM");
-  const until = Date.now() + graceMs;
-  while (procs.size > 0 && Date.now() < until) await Bun.sleep(20);
-  for (const proc of procs) killProcessGroup(proc, "SIGKILL");
-}
-
-export async function streamLines(
-  stream: ReadableStream<Uint8Array>,
-  onLine: (line: string) => void,
-): Promise<void> {
-  const decoder = new TextDecoder();
-  let buf = "";
-  for await (const chunk of stream) {
-    buf += decoder.decode(chunk, { stream: true });
-    for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) {
-      onLine(buf.slice(0, nl));
-      buf = buf.slice(nl + 1);
-    }
-  }
-  buf += decoder.decode();
-  if (buf.length > 0) onLine(buf);
-}
-
 export async function drainProcess(
   run: DrainableProc,
   seconds: number,

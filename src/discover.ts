@@ -27,15 +27,7 @@ const TEST_HELPER_RE = /(?:^|\/)(?:test|tests|__tests__|helpers?|fixtures?)(?:\/
 export const SUBPROCESS_RE =
   /\b(?:Bun\.spawn|Bun\.spawnSync|spawnSync|execSync|execFileSync|child_process)\b|node:child_process/u;
 
-export const FS_WRITE_RE =
-  /\b(?:writeFileSync|mkdtempSync|rmSync|mkdirSync|appendFileSync|renameSync|copyFileSync|cpSync|symlinkSync|chmodSync|Bun\.write)\b|fs\/promises/u;
-
-export const STATEFUL_SUITE_RE =
-  /\b(?:writeFileSync|mkdtempSync|rmSync|mkdirSync|appendFileSync|renameSync|copyFileSync|cpSync|symlinkSync|chmodSync|Bun\.write|spyOn|beforeAll|afterAll|process\.env|Bun\.env|fetch|createServer|Bun\.serve)\b|fs\/promises/u;
-
-export const SCHEMATA_BLOCK_RE = /\b(?:mock\.module)\b|\.only\b/u;
-
-export const IMPURE_SUITE_RE =
+const IMPURE_SUITE_RE =
   /\b(?:writeFileSync|mkdtempSync|rmSync|mkdirSync|appendFileSync|renameSync|copyFileSync|cpSync|symlinkSync|chmodSync|Bun\.write|Bun\.spawn|Bun\.spawnSync|spawnSync|execSync|execFileSync|child_process|mock\.module|spyOn|setDefaultTimeout|beforeAll|afterAll|process\.env|Bun\.env|fetch|createServer|Bun\.serve)\b|fs\/promises|\.(?:each|only|skip|todo|if|skipIf|todoIf|failing)\b/u;
 
 const TS_TRANSPILER = new Bun.Transpiler({ loader: "ts" });
@@ -457,10 +449,9 @@ export interface TestIndex {
 
 export function buildTestIndex(
   root: string,
-  opts?: { readonly depth?: number; readonly timings?: ReadonlyMap<string, number> },
+  opts?: { readonly depth?: number },
 ): TestIndex {
   const depth = opts?.depth ?? Number.POSITIVE_INFINITY;
-  const timings = opts?.timings ?? new Map<string, number>();
   const aliases = loadRepoAliases(root);
   const tests = discoverTestFiles(root);
   const importCache = new Map<string, readonly string[]>();
@@ -547,10 +538,6 @@ export function buildTestIndex(
       const directDiff =
         (direct.get(a)?.has(owner) === true ? 0 : 1) - (direct.get(b)?.has(owner) === true ? 0 : 1);
       if (directDiff !== 0) return directDiff;
-      const ta = timings.get(a) ?? timings.get(suiteNameForPath(a));
-      const tb = timings.get(b) ?? timings.get(suiteNameForPath(b));
-      if (ta !== undefined && tb !== undefined) return ta - tb;
-      if (ta !== undefined || tb !== undefined) return ta === undefined ? 1 : -1;
       const tierDiff = speedTierOf(a) - speedTierOf(b);
       if (tierDiff !== 0) return tierDiff;
       return statSync(join(root, a)).size - statSync(join(root, b)).size;
