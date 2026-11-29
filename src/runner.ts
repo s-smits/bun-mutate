@@ -138,7 +138,8 @@ export async function runMutationSpecs(opts: RunOptions): Promise<RunSummary> {
     if (!madeDirs.has(dir)) mkdirSync(dir, { recursive: true });
     madeDirs.add(dir);
     const { id, file, line, label, source } = item.mutant;
-    const row: ResultRow = { id, file, line, label, killed, reached, source };
+    const tests = reached.flatMap((name) => allSuites.get(name) ?? [name]);
+    const row: ResultRow = { id, file, line, label, killed, reached: tests, source };
     appendFileSync(item.out, `${JSON.stringify(row)}\n`);
     rows.push(row);
   };

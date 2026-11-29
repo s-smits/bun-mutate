@@ -461,7 +461,7 @@ describe("git diff parsing and zero-flag diff-hunk mode", () => {
       expect(cli("report", join(dir, "a", "results.jsonl"), recheckOut, "--survivors").out).toBe(`${String(line3)}\n`);
       expect(cli("report", "--survivors").out).toBe(`${String(line3)}\n`);
       const lapsed = cli("report", join(dir, "a", "results.jsonl"));
-      expect([lapsed.code, lapsed.out.includes("Lapsed answer, its line is gone")]).toEqual([3, true]);
+      expect([lapsed.code, lapsed.out.includes("Delete the ledger row whose line is gone")]).toEqual([3, true]);
       expect(cli("report", join(dir, "a", "results.jsonl"), "--no-fail").code).toBe(0);
 
       // A second recheck starts its default output fresh instead of resuming the first by ID.

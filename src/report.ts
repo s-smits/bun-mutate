@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { mutantsOf } from "./mutants.ts";
+import { mutantsOf, mutatedLine } from "./mutants.ts";
 import type { Mutant, ResultRow, VerdictKind, VerdictMap } from "./types.ts";
 
 export function verdictOf(killed: Readonly<VerdictMap>): VerdictKind {
@@ -45,11 +45,14 @@ export interface TreeReading {
  */
 export function readAtTree(root: string, rows: readonly ResultRow[]): TreeReading {
   const current = new Map<string, readonly Mutant[]>();
+  const texts = new Map<string, string>();
   const merged = new Map<string, ResultRow>();
   const gone = new Set<string>();
   for (const row of rows) {
     if (!current.has(row.file)) {
-      current.set(row.file, existsSync(join(root, row.file)) ? mutantsOf(root, row.file) : []);
+      const exists = existsSync(join(root, row.file));
+      current.set(row.file, exists ? mutantsOf(root, row.file) : []);
+      texts.set(row.file, exists ? readFileSync(join(root, row.file), "utf8") : "");
     }
     const same = (current.get(row.file) ?? []).filter(
       (mutant) =>
@@ -71,6 +74,7 @@ export function readAtTree(root: string, rows: readonly ResultRow[]): TreeReadin
         label,
         killed,
         source,
+        after: mutatedLine(texts.get(file) ?? "", mutant),
         ...(reach.length === 0 ? {} : { reached: [...new Set(reach.flat())] }),
       });
     }
@@ -87,6 +91,7 @@ export interface SurvivorEntry {
   readonly source: string;
   readonly key: string;
   readonly reached: readonly string[] | null;
+  readonly after: string | null;
 }
 
 export const ANSWER_KINDS: ReadonlySet<string> = new Set(["equivalent", "presentation", "unit-only"]);
@@ -158,7 +163,8 @@ export function survivorEntries(rows: readonly ResultRow[]): SurvivorEntry[] {
   return rows.flatMap((row) => {
     if (verdictOf(row.killed) !== "survived") return [];
     const { id, file, line, label, source = "" } = row;
-    return [{ id, file, line, label, source, key: keyOf(file, label, source), reached: row.reached ?? null }];
+    const after = row.after ?? null;
+    return [{ id, file, line, label, source, key: keyOf(file, label, source), reached: row.reached ?? null, after }];
   });
 }
 
@@ -172,14 +178,12 @@ export function formatSurvivorClusters(entries: readonly SurvivorEntry[]): strin
   return groups.flatMap((group) => {
     const first = group[0];
     if (first === undefined) return [];
-    const counts = new Map<string, number>();
-    for (const { label } of group) counts.set(label, (counts.get(label) ?? 0) + 1);
-    const ops = [...counts].map(([label, n]) => (n > 1 ? `${label} x${String(n)}` : label)).join(", ");
     const snippet = first.source === "" ? "" : `  ${first.source}`;
-    const line = `- \`${first.file}:${String(first.line)}  [${String(group.length)}: ${ops}]${snippet}\``;
+    const line = `- \`${first.file}:${String(first.line)}${snippet}\``;
+    const changes = group.map(({ label, after }) => `  - ${label}${after === null ? "" : `: \`${after}\``}`);
     const known = group.flatMap(({ reached }) => (reached === null ? [] : [reached]));
-    if (known.length < group.length) return [line];
-    return [line, `  ${routeOf([...new Set(known.flat())])}`];
+    if (known.length < group.length) return [line, ...changes];
+    return [line, ...changes, `  ${routeOf([...new Set(known.flat())])}`];
   });
 }
 
@@ -231,6 +235,12 @@ export interface MarkdownReport {
   readonly open: number;
   readonly unread: number;
   readonly score: number | null;
+  /** The unanswered survivors at the current tree. */
+  readonly survivors: readonly SurvivorEntry[];
+  /** Current IDs of the unread mutants. */
+  readonly unreadIds: readonly string[];
+  /** What to do next, in order, as plain sentences with exact commands. */
+  readonly next: readonly string[];
   /** Each open survivor line with how to resolve it, then how to answer survivors and rerun unread mutants. */
   readonly steps: readonly string[];
   /** Current IDs of the unanswered survivors and unread mutants, for `--only`. */
@@ -252,6 +262,8 @@ export function buildMarkdownReport(opts: {
   readonly idsFile?: string | null;
   readonly answered?: Answers;
   readonly listStale?: boolean;
+  /** The command that reruns this report's open survivors and unread mutants. */
+  readonly recheck?: string | null;
 }): MarkdownReport {
   const answered = opts.answered ?? new Map<string, Answer>();
   const { rows, gone } = readAtTree(opts.root, opts.rows);
@@ -279,17 +291,22 @@ export function buildMarkdownReport(opts: {
     lines.push(`| \`${file}\` | ${String(k)} | ${String(s)} | ${String(u)} | ${formatScore(k, s)} | ${suitesInGroup(group)} |`);
   }
   const [killed = 0, survived = 0, unread = 0] = counts(rows);
-  const steps = formatSurvivorClusters(entries);
-  if (entries.length > 0) {
-    steps.push(
-      "Answer a survivor no test should catch with a tab-separated row in the ledger (`answered-survivors.tsv`, or `--answers`): path, label (or `*` for the whole line), source line, kind (`equivalent`, `presentation` or `unit-only`) and a reason a reviewer can check.",
-    );
-  }
-  if (unread > 0) {
-    steps.push(
-      `Unread: ${String(unread)} mutant(s) timed out or crashed, so they have no verdict; rerun them with \`--recheck <results.jsonl>\`, raising \`--timeout\` if they hang.`,
-    );
-  }
+  const unreadIds = rows.flatMap(({ id, killed }) => (verdictOf(killed) === "unread" ? [id] : []));
+  const rerun = opts.recheck == null ? "`bun-mutate run --recheck <results.jsonl>`" : `\`${opts.recheck}\``;
+  const next = [
+    ...lapsed.map((key) => `Delete the ledger row whose line is gone: \`${key}\`.`),
+    ...(entries.length === 0
+      ? []
+      : [
+          `Kill each survivor with an assertion in one of the tests that ran it, one that fails on the mutated line shown and passes on the original; where no test runs the line, add one or delete code nothing calls.`,
+          "Answer a survivor no test should catch with a tab-separated row in the ledger (`answered-survivors.tsv`, or `--answers`): path, label (or `*` for the whole line), source line, kind (`equivalent`, `presentation` or `unit-only`) and a reason a reviewer can check.",
+        ]),
+    ...(unread === 0
+      ? []
+      : [`${String(unread)} mutant(s) timed out or crashed and have no verdict; rerun them, raising \`--timeout\` if they hang.`]),
+    ...(recheckIds.length === 0 ? [] : [`Then rerun what is open with ${rerun}, and repeat until nothing is.`]),
+  ];
+  const steps = [...formatSurvivorClusters(entries), ...(next.length === 0 ? [] : ["", "Next:", ...next.map((step, at) => `${String(at + 1)}. ${step}`)])];
   lines.push("");
   for (const [file, n] of opts.untested ?? []) lines.push(`No nearby test: \`${file}\` (${String(n)} mutants)`);
   lines.push(
@@ -297,7 +314,6 @@ export function buildMarkdownReport(opts: {
   );
   if (all.length > entries.length) lines.push(`Answered in the ledger: ${String(all.length - entries.length)}`);
   if (gone > 0) lines.push(`Gone: ${String(gone)} earlier mutant(s) on lines since changed or removed`);
-  for (const key of lapsed) lines.push(`Lapsed answer, its line is gone (delete the row): \`${key}\``);
   for (const key of stale) lines.push(`Stale answer, no such survivor now (delete the row): \`${key}\``);
   if (opts.idsFile !== null && opts.idsFile !== undefined && recheckIds.length > 0) {
     lines.push(`Recheck IDs (\`bun-mutate run --only\`): \`${opts.idsFile}\``);
@@ -310,6 +326,9 @@ export function buildMarkdownReport(opts: {
     open: entries.length,
     unread,
     score: mutationScore(killed, survived),
+    survivors: entries,
+    unreadIds,
+    next,
     steps,
     recheckIds,
     stale,
@@ -340,4 +359,28 @@ export function recheckTargets(root: string, rows: readonly ResultRow[], answere
   const targets = new Map<string, string[]>();
   for (const { file, id } of open) targets.set(file, [...(targets.get(file) ?? []), id]);
   return { targets, gone: reading.gone, anchored: open.length };
+}
+
+/** The report as data for an agent: every open item with what it needs to act, and the steps in order. */
+export function agentView(report: MarkdownReport) {
+  return {
+    killed: report.killed,
+    survived: report.survived,
+    unread: report.unread,
+    score: report.score,
+    open: report.survivors.map(({ id, file, line, label, source, after, reached }) => ({
+      id,
+      file,
+      line,
+      label,
+      source,
+      mutated: after,
+      tests: reached,
+      ledgerRow: [file, label, source, "<equivalent|presentation|unit-only>", "<reason>"].join("\t"),
+    })),
+    unreadIds: report.unreadIds,
+    lapsed: report.lapsed,
+    stale: report.stale,
+    next: report.next,
+  };
 }

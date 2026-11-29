@@ -31,8 +31,9 @@ export {
   gitMaybe,
   resolveDiffRef,
 } from "./git.ts";
-export { applyMutant, mutantsFromSource, mutantsOf } from "./mutants.ts";
+export { applyMutant, mutantsFromSource, mutantsOf, mutatedLine } from "./mutants.ts";
 export {
+  agentView,
   buildMarkdownReport,
   classifyRow,
   formatReportTable,

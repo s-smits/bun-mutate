@@ -102,7 +102,7 @@ describe("process-isolated execution", () => {
       const dead = pruned.rows.filter((r) => r.line === 5 || r.line === 6);
       expect(dead.length).toBeGreaterThan(0);
       expect(dead.every((r) => r.reached?.length === 0 && verdictOf(r.killed) === "survived")).toBe(true);
-      expect(unpruned.rows.filter((r) => r.line === 5 || r.line === 6).every((r) => r.reached?.includes("two") === true)).toBe(true);
+      expect(unpruned.rows.filter((r) => r.line === 5 || r.line === 6).every((r) => r.reached?.includes("two.test.ts") === true)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -258,7 +258,7 @@ describe("process-isolated execution", () => {
       // Verify the `x > 10`, `x + 1`, `x - 1` mutants were all killed by the subprocess test
       const killed = res.rows.filter((r) => verdictOf(r.killed) === "killed");
       expect(killed.length).toBeGreaterThanOrEqual(5);
-      expect(res.rows.every((r) => r.reached?.includes("cli") === true || verdictOf(r.killed) === "killed")).toBe(true);
+      expect(res.rows.every((r) => r.reached?.some((path) => path.endsWith("cli.test.ts")) === true || verdictOf(r.killed) === "killed")).toBe(true);
       // Source file in original repo must remain untouched
       expect(readFileSync(join(dir, "src", "cli-target.ts"), "utf8")).toContain("if (x > 10) return x + 1;");
     } finally {

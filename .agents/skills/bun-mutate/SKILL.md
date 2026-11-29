@@ -23,8 +23,14 @@ bun-mutate list [--diff [base]] [files...]
 bun-mutate run --recheck .bun-mutate/<run>/results.jsonl
 
 # Read every run so far (or the named ones) at the current tree; exits 3 while anything is open
-bun-mutate report [results.jsonl...] [--old <suite>] [--survivors]
+bun-mutate report [results.jsonl...] [--old <suite>] [--survivors] [--json]
 ```
+
+## Working as an agent
+
+Read results as data: `run`, `diff` and `report` take `--json`. Each item in `open` is one unanswered survivor with its `file`, `line`, `label`, `source` (the original line), `mutated` (the line as the mutant leaves it), `tests` (the test files that ran with it active; empty when no test runs the line) and `ledgerRow` (a ledger row with only `kind` and `reason` left to fill). `unreadIds` lists mutants with no verdict, `lapsed` lists ledger rows to delete, and `next` gives the steps in order with the exact recheck command. The text report ends with the same `Next:` steps.
+
+The loop, per survivor: write an assertion in one of its `tests` that fails on `mutated` and passes on `source`, or delete the code if nothing needs it, or append its `ledgerRow` with a kind and a checkable reason. Then run the recheck command from `next`, and repeat until `bun-mutate report` exits `0`.
 
 Key flags:
 - `--out-dir <dir>` / `--out <jsonl>`: resume-safe JSONL output (`results.jsonl`, `report.md`, `survivors.ids.txt`). Unrun mutants stay unrecorded so rerunning the same command resumes cleanly.
@@ -38,9 +44,9 @@ Key flags:
 Never chase raw survivor counts by adding isolated unit tests with synthetic stubs. Work strictly in order on each `file:line` cluster in `report.md`:
 
 1. **Read the suite routing first (`reached` vs unreached).**
-   Each cluster in `report.md` names the suites that actually ran with the mutant active:
-   - *Ran under named suites*: those tests already execute the line without distinguishing the mutation — audit the code first, then add an assertion to one of those existing flows if the behaviour is load-bearing.
-   - *No suite reaches its line*: treat the line as a deletion candidate first, or reach it through a real end-to-end entry point.
+   Each cluster in `report.md` shows every surviving mutant's mutated line and names the test files that actually ran with it active:
+   - *Ran under named tests*: those tests already execute the line without distinguishing the mutation — audit the code first, then add an assertion to one of those existing flows if the behaviour is load-bearing.
+   - *No test runs its line*: the line is untested; cover it through a real entry point, or delete it if nothing calls it.
    - *`unread` rows*: never treat a timeout, crash, or missing verdict as a kill or a survivor; fix the hang/flake and re-run to a real verdict (`killed` or `survived`).
 
 2. **Audit production code and test value before writing any test.**

@@ -20,10 +20,12 @@ export interface ResultRow {
   readonly line: number;
   readonly label: string;
   readonly killed: VerdictMap;
-  /** Suites that ran with the mutant active; the rest skipped it because their coverage never reaches its line. */
+  /** Test files that ran with the mutant active; the rest skipped it because their coverage never reaches its line. */
   readonly reached?: readonly string[];
   /** The trimmed source line at run time, so answers and rechecks survive later edits. */
   readonly source?: string;
+  /** The mutant's line as mutated, filled in when rows are read at the current tree. */
+  readonly after?: string;
 }
 
 export interface TargetSpec {

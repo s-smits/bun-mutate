@@ -139,3 +139,11 @@ export function mutantsOf(root: string, file: string): Mutant[] {
 export function applyMutant(source: string, mutant: Pick<Mutant, "start" | "end" | "text">): string {
   return source.slice(0, mutant.start) + mutant.text + source.slice(mutant.end);
 }
+
+/** The mutant's line as the mutant leaves it, whitespace collapsed, so a reader sees the change that survived. */
+export function mutatedLine(source: string, mutant: Pick<Mutant, "start" | "end" | "text">): string {
+  const out = applyMutant(source, mutant);
+  const end = out.indexOf("\n", mutant.start + mutant.text.length);
+  const line = out.slice(out.lastIndexOf("\n", mutant.start - 1) + 1, end === -1 ? undefined : end).replace(/\s+/gu, " ").trim();
+  return line === "" || line === ";" ? "(statement removed)" : line;
+}

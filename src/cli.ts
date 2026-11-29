@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import {
   buildSuiteMap,
   buildTestIndex,
@@ -11,6 +11,7 @@ import {
 import { diffChangedLines, gitMaybe, resolveDiffRef } from "./git.ts";
 import { mutantsOf } from "./mutants.ts";
 import {
+  agentView,
   type Answers,
   buildMarkdownReport,
   formatReportTable,
@@ -55,6 +56,8 @@ Options:
   --until <ISO|HH:MM>      Stop starting new mutants after deadline
   --old <suite>            (report) Compare a baseline suite against newer suites
   --survivors              (report) Print surviving and unread mutant IDs
+  --json                   Print the result as JSON: every open survivor with its mutated line, the
+                           tests that ran it and a ledger row to fill in, unread IDs, and the next steps
   --write-ids <file>       Write surviving and unread IDs for \`--only\`
   --answers <tsv>          Ledger of answered survivors (default: answered-survivors.tsv at the root)
   --no-fail                Exit 0 even when survivors, unread mutants or lapsed answers remain
@@ -288,6 +291,13 @@ function resultsUnder(root: string): string[] {
     .toSorted((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs);
 }
 
+/** The exact command that reruns a results file's open survivors and unread mutants, from the current directory. */
+function recheckCommand(root: string, results: string): string {
+  const rel = (path: string) => relative(process.cwd(), path) || ".";
+  const rootArg = resolve(root) === process.cwd() ? "" : ` --root ${rel(root)}`;
+  return `bun-mutate run --recheck ${rel(results)}${rootArg}`;
+}
+
 function handleReport(root: string, jsonlFiles: readonly string[], flags: ReadonlyMap<string, string | true>): number {
   const paths = jsonlFiles.length > 0 ? jsonlFiles.map((file) => resolve(file)) : resultsUnder(root);
   if (paths.length === 0) die(`report found no results under ${join(root, ".bun-mutate")}; pass a JSONL file`);
@@ -300,6 +310,7 @@ function handleReport(root: string, jsonlFiles: readonly string[], flags: Readon
           heading: `# Mutation report from ${String(paths.length)} run(s)`,
           rows,
           answered: answersOf(root, flags),
+          recheck: paths.length === 1 ? recheckCommand(root, paths[0] ?? "") : null,
         })
       : null;
   const atTree = old === null ? [] : readAtTree(root, rows).rows;
@@ -308,6 +319,8 @@ function handleReport(root: string, jsonlFiles: readonly string[], flags: Readon
   if (writeIds !== null) writeSurvivorsFile(writeIds, ids);
   if (flags.has("survivors")) {
     for (const id of ids) console.log(id);
+  } else if (flags.has("json") && report !== null) {
+    console.log(JSON.stringify(agentView(report), null, 2));
   } else {
     console.log(report?.markdown.trimEnd() ?? formatReportTable(atTree, old ?? ""));
   }
@@ -475,6 +488,7 @@ async function handleRun(
       idsFile: ids,
       answered: answersOf(root, flags),
       listStale: !isDiff && recheckPath === null && explicitFiles.length === 0,
+      recheck: recheckCommand(root, outPath),
     });
   const wroteIds = writeSurvivorsFile(idsFile, reportOf(null).recheckIds);
   if (!wroteIds) rmSync(idsFile, { force: true });
@@ -492,10 +506,7 @@ async function handleRun(
           heldBefore: summary.heldBefore,
           unrun: summary.unrun,
           refused: summary.refused,
-          killed: report.killed,
-          survived: report.survived,
-          unread: report.unread,
-          score: report.score,
+          ...agentView(report),
           untested: untested.map(([file, mutants]) => ({ file, mutants })),
           out: outPath,
           idsFile: wroteIds ? idsFile : null,

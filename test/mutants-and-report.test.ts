@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  agentView,
   buildMarkdownReport,
   classifyRow,
   formatReportTable,
@@ -109,7 +110,10 @@ describe("verdictOf and reporting", () => {
 
       const clusters = formatSurvivorClusters(entries);
       expect(clusters).toEqual([
-        "- `a.ts:2  [3: > -> >=, && -> ||, < -> <=]  return x > 0 && x < 10;`",
+        "- `a.ts:2  return x > 0 && x < 10;`",
+        "  - > -> >=",
+        "  - && -> ||",
+        "  - < -> <=",
       ]);
 
 
@@ -186,20 +190,29 @@ describe("verdictOf and reporting", () => {
       expect(md.recheckIds).toEqual(["a.ts:33:delete if", "a.ts:65:> -> >="]);
       expect(md.stale).toEqual(["a.ts  > -> >=  return x > 2 ? x : 1;"]);
       expect(md.lapsed).toEqual(["a.ts  > -> >=  return x > 2 ? x : 1;"]);
-      expect(md.markdown).toContain("Lapsed answer, its line is gone (delete the row): `a.ts  > -> >=  return x > 2 ? x : 1;`");
+      expect(md.next[0]).toBe("Delete the ledger row whose line is gone: `a.ts  > -> >=  return x > 2 ? x : 1;`.");
+      expect(md.next.at(-1)).toBe("Then rerun what is open with `bun-mutate run --recheck <results.jsonl>`, and repeat until nothing is.");
+      const view = agentView(md);
+      expect(view.open.map(({ mutated, tests, ledgerRow }) => [mutated, tests, ledgerRow.split("\t").slice(0, 3)])).toEqual([
+        ["(statement removed)", ["u"], ["a.ts", "delete if", guard]],
+        ["return x >= 1 ? x : 1;", [], ["a.ts", "> -> >=", tail]],
+      ]);
 
       writeFileSync(ledger, `${answer("*", guard, "equivalent")}\n`);
       const wild = buildMarkdownReport({ root: dir, heading: "# Test", rows, answered: readAnswers(ledger) });
       expect([wild.open, wild.recheckIds, wild.lapsed]).toEqual([1, ["a.ts:65:> -> >="], []]);
-      expect(md.steps.slice(0, 4)).toEqual([
-        "- `a.ts:2  [1: delete if]  if (x < 0) return 0;`",
+      expect(md.steps.slice(0, 8)).toEqual([
+        "- `a.ts:2  if (x < 0) return 0;`",
+        "  - delete if: `(statement removed)`",
         "  ran under `u`: assert it through one of these tests, or answer it",
-        "- `a.ts:3  [1: > -> >=]  return x > 1 ? x : 1;`",
+        "- `a.ts:3  return x > 1 ? x : 1;`",
+        "  - > -> >=: `return x >= 1 ? x : 1;`",
         "  no test runs its line: cover it, delete it if nothing calls it, or answer it",
+        "",
+        "Next:",
       ]);
-      expect(md.steps[4]).toStartWith("Answer a survivor no test should catch");
       expect(routeOf(["a", "b", "c", "d"])).toStartWith("ran under `a`, `b`, `c` and 1 more:");
-      expect(formatSurvivorClusters(survivorEntries(rows.map(({ reached: _, ...row }) => row)))).toHaveLength(2);
+      expect(formatSurvivorClusters(survivorEntries(rows.map(({ reached: _, ...row }) => row))).filter((line) => !line.startsWith("  - "))).toHaveLength(2);
 
       for (const kind of ["fine", "presentation"]) {
         const bad = join(dir, `${kind}.tsv`);
