@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
   buildSuiteMap,
@@ -12,16 +12,15 @@ import { loadCachedDurations } from "./exec.ts";
 import { diffChangedLines, gitMaybe, resolveDiffRef } from "./git.ts";
 import { mutantsOf } from "./mutants.ts";
 import {
+  type Answers,
   buildMarkdownReport,
   formatReportTable,
   formatScore,
-  formatSurvivorClusters,
-  survivorLineCount,
   readAnswers,
+  readAtTree,
   recheckIdsOf,
   recheckTargets,
   rowsOf,
-  survivorEntries,
   writeSurvivorsFile,
 } from "./report.ts";
 import { runMutationSpecs } from "./runner.ts";
@@ -35,7 +34,10 @@ Usage:
   bun-mutate diff [base] [options]           Mutate only git diff hunks (auto-detects base branch)
   bun-mutate run [files...] [options]        Run mutation testing (zero-config or explicit files/suites)
   bun-mutate list [files...] [options]       Count mutants per file (supports --diff [base])
-  bun-mutate report <jsonl...> [options]     Tabulate results and print clustered survivors
+  bun-mutate report [jsonl...] [options]     Read runs at the current tree; exits 3 while anything is open
+
+A file argument may name a line range, as src/a.ts:40-60 or src/a.ts:42. report reads every
+.bun-mutate/*/results.jsonl, oldest first, when given no files.
 
 Options:
   --root <dir>             Repository root (default: current working directory)
@@ -59,7 +61,7 @@ Options:
   --survivors              (report) Print surviving and unread mutant IDs
   --write-ids <file>       Write surviving and unread IDs for \`--only\`
   --answers <tsv>          Ledger of answered survivors (default: answered-survivors.tsv at the root)
-  --no-fail                Exit 0 even when survivors or unread mutants remain
+  --no-fail                Exit 0 even when survivors, unread mutants or lapsed answers remain
   -q, --quiet              Suppress progress lines on stderr
   -h, --help               Show this help
   -v, --version            Show version`;
@@ -239,7 +241,24 @@ function resolveDiffTargets(
   return { ref, targets };
 }
 
-function handleList(root: string, files: readonly string[], flags: ReadonlyMap<string, string | true>): void {
+/** Splits `file:lo-hi` and `file:line` arguments into files and, for ranged ones, the IDs on those lines. */
+function rangesOf(root: string, args: readonly string[]): { files: string[]; ids: Map<string, string[]> } {
+  const ids = new Map<string, string[]>();
+  const files = args.map((arg) => {
+    const ranged = /^(?<file>.+):(?<lo>\d+)(?:-(?<hi>\d+))?$/u.exec(arg)?.groups;
+    if (ranged === undefined || existsSync(join(root, arg))) return toPosix(arg);
+    const file = toPosix(ranged.file ?? "");
+    const lo = Number(ranged.lo);
+    const hi = ranged.hi === undefined ? lo : Number(ranged.hi);
+    const inRange = mutantsOf(root, file).filter(({ line }) => line >= lo && line <= hi);
+    ids.set(file, [...(ids.get(file) ?? []), ...inRange.map(({ id }) => id)]);
+    return file;
+  });
+  return { files: [...new Set(files)], ids };
+}
+
+function handleList(root: string, args: readonly string[], flags: ReadonlyMap<string, string | true>): void {
+  const { files, ids } = rangesOf(root, args);
   const diffFlag = flags.get("diff");
   if (diffFlag !== undefined) {
     const { ref, targets } = resolveDiffTargets(root, typeof diffFlag === "string" ? diffFlag : null, files);
@@ -250,9 +269,9 @@ function handleList(root: string, files: readonly string[], flags: ReadonlyMap<s
     for (const [file, ids] of targets) console.log(`${file}\t${String(ids.length)}`);
     return;
   }
-  const list = files.length > 0 ? files.map(toPosix) : discoverSourceFiles(root);
+  const list = files.length > 0 ? files : discoverSourceFiles(root);
   for (const file of list) {
-    console.log(`${file}\t${String(mutantsOf(root, file).length)}`);
+    console.log(`${file}\t${String(ids.get(file)?.length ?? mutantsOf(root, file).length)}`);
   }
 }
 
@@ -264,35 +283,45 @@ function stayAwake(): void {
   }
 }
 
-function answersOf(root: string, flags: ReadonlyMap<string, string | true>): ReadonlySet<string> {
+function answersOf(root: string, flags: ReadonlyMap<string, string | true>): Answers {
   const named = strFlag(flags, "answers");
   return readAnswers(named === null ? join(root, "answered-survivors.tsv") : resolve(named));
 }
 
-function handleReport(root: string, jsonlFiles: readonly string[], flags: ReadonlyMap<string, string | true>): void {
-  if (jsonlFiles.length === 0) die("report expects at least one JSONL file\n\n" + USAGE);
+function resultsUnder(root: string): string[] {
+  const dir = join(root, ".bun-mutate");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .map((name) => join(dir, name, "results.jsonl"))
+    .filter((path) => existsSync(path))
+    .toSorted((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs);
+}
+
+function handleReport(root: string, jsonlFiles: readonly string[], flags: ReadonlyMap<string, string | true>): number {
+  const paths = jsonlFiles.length > 0 ? jsonlFiles.map((file) => resolve(file)) : resultsUnder(root);
+  if (paths.length === 0) die(`report found no results under ${join(root, ".bun-mutate")}; pass a JSONL file`);
+  const rows = paths.flatMap(rowsOf);
   const old = strFlag(flags, "old");
-  const rows = jsonlFiles.flatMap(rowsOf);
-  const answered = answersOf(root, flags);
-  const all = survivorEntries(root, rows);
-  const answeredIds = new Set(all.filter(({ key }) => answered.has(key)).map(({ id }) => id));
-  const ids = recheckIdsOf(rows, old).filter((id) => old !== null || !answeredIds.has(id));
+  const report =
+    old === null
+      ? buildMarkdownReport({
+          root,
+          heading: `# Mutation report from ${String(paths.length)} run(s)`,
+          rows,
+          answered: answersOf(root, flags),
+        })
+      : null;
+  const atTree = old === null ? [] : readAtTree(root, rows).rows;
+  const ids = report?.recheckIds ?? recheckIdsOf(atTree, old);
   const writeIds = strFlag(flags, "write-ids");
-  if (writeIds !== null && ids.length > 0) writeSurvivorsFile(writeIds, ids);
+  if (writeIds !== null) writeSurvivorsFile(writeIds, ids);
   if (flags.has("survivors")) {
     for (const id of ids) console.log(id);
-    return;
+  } else {
+    console.log(report?.markdown.trimEnd() ?? formatReportTable(atTree, old ?? ""));
   }
-  console.log(formatReportTable(rows, old));
-  if (old === null) {
-    const entries = all.filter(({ key }) => !answered.has(key));
-    const clusters = formatSurvivorClusters(entries);
-    if (clusters.length > 0) {
-      console.log("");
-      console.log(`Survivors: ${String(entries.length)} across ${String(survivorLineCount(entries))} line(s)`);
-      for (const line of clusters) console.log(line);
-    }
-  }
+  const open = ids.length > 0 || (report?.lapsed.length ?? 0) > 0;
+  return old === null && open && !flags.has("no-fail") ? 3 : 0;
 }
 
 async function handleRun(
@@ -308,7 +337,8 @@ async function handleRun(
       : typeof flags.get("diff") === "string"
         ? String(flags.get("diff"))
         : null;
-  const explicitFiles = sub === "diff" ? rest.slice(1) : rest;
+  const ranged = rangesOf(root, sub === "diff" ? [] : rest);
+  const explicitFiles = sub === "diff" ? rest.slice(1) : ranged.files;
 
   const outDirFlag = strFlag(flags, "out-dir", "state");
   const outFlag = strFlag(flags, "out");
@@ -344,27 +374,28 @@ async function handleRun(
 
   let diffRef: string | null = null;
   let targetFiles: string[];
-  let diffIdsByFile: Map<string, string[]> | null = null;
+  let idsByFile: Map<string, string[]> | null = ranged.ids.size > 0 ? ranged.ids : null;
 
   if (recheckPath !== null) {
-    if (isDiff || onlyIds !== undefined) die("--recheck takes neither --diff nor --only");
+    if (isDiff || onlyIds !== undefined || idsByFile !== null) die("--recheck takes no --diff, --only or line range");
     const recheck = recheckTargets(root, rowsOf(resolve(recheckPath)), answersOf(root, flags));
     console.error(
-      `recheck: ${String(recheck.anchored)} open row(s) found at this tree, ${String(recheck.gone)} on lines since changed or removed`,
+      `recheck: ${String(recheck.anchored)} open mutant(s) at this tree, ${String(recheck.gone)} earlier on lines since changed or removed`,
     );
-    diffIdsByFile = recheck.targets;
+    idsByFile = recheck.targets;
     targetFiles = [...recheck.targets.keys()];
   } else if (isDiff) {
     const resolved = resolveDiffTargets(root, diffRefArg, explicitFiles);
     diffRef = resolved.ref;
-    diffIdsByFile = resolved.targets;
+    idsByFile = resolved.targets;
     targetFiles = [...resolved.targets.keys()];
     if (targetFiles.length === 0) {
       console.log(`0 diff mutants since ${diffRef.slice(0, 12)}`);
       return 0;
     }
   } else {
-    targetFiles = explicitFiles.length > 0 ? explicitFiles.map(toPosix) : discoverSourceFiles(root);
+    if (onlyIds !== undefined && idsByFile !== null) die("--only takes no line range");
+    targetFiles = explicitFiles.length > 0 ? explicitFiles : discoverSourceFiles(root);
     if (targetFiles.length === 0) die(`no TypeScript source files found in ${root}`);
   }
 
@@ -383,12 +414,7 @@ async function handleRun(
   const untested: [string, number][] = [];
 
   for (const file of targetFiles) {
-    const idsForFile =
-      onlyIds !== undefined
-        ? onlyIds
-        : diffIdsByFile !== null
-          ? (diffIdsByFile.get(file) ?? [])
-          : undefined;
+    const idsForFile = onlyIds ?? idsByFile?.get(file);
     if (explicitSuites !== null) {
       specs.push(
         idsForFile === undefined
@@ -516,7 +542,7 @@ async function handleRun(
     console.error(`${String(summary.unrun)} mutants left unrun; re-run to resume`);
     return 1;
   }
-  const hasGap = report.open > 0 || report.unread > 0 || (isDiff && untested.length > 0);
+  const hasGap = report.recheckIds.length > 0 || report.lapsed.length > 0 || (isDiff && untested.length > 0);
   if ((isDiff || recheckPath !== null || flags.has("fail-on-survivors")) && !flags.has("no-fail") && hasGap) {
     return 3;
   }
@@ -540,10 +566,7 @@ async function main(): Promise<void> {
     handleList(root, rest, flags);
     return;
   }
-  if (sub === "report") {
-    handleReport(root, rest, flags);
-    return;
-  }
+  if (sub === "report") process.exit(handleReport(root, rest, flags));
   if (sub === "run" || sub === "diff") {
     const code = await handleRun(sub, root, rest, flags);
     process.exit(code);

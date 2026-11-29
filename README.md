@@ -26,8 +26,10 @@ bun run src/cli.ts diff
 # Or once installed on PATH / linked as a bin:
 bun-mutate diff
 bun-mutate run src/math.ts
+bun-mutate run src/math.ts:40-60     # one line range
 bun-mutate list --diff
 bun-mutate run --recheck .bun-mutate/run-worktree/results.jsonl
+bun-mutate report                    # every run so far, read at the current tree
 ```
 
 ## Zero-Config Repository Inference
@@ -61,9 +63,9 @@ Handles subprocess-spawning suites, unencoded sites, and schemata handoffs:
 | Command / Flag | Description |
 | --- | --- |
 | `bun-mutate diff [base]` | Mutate changed lines since `[base]`. Exits `3` on unanswered survivors, unread mutants, or untested changed files. |
-| `bun-mutate run [files...]` | Mutate specified files or all discovered source files. |
+| `bun-mutate run [files...]` | Mutate specified files or all discovered source files. A file may name a line range: `src/a.ts:40-60` or `src/a.ts:42`. |
 | `bun-mutate list [files...]` | Print per-file mutant counts (supports `--diff [base]`). |
-| `bun-mutate report <jsonl...>` | Print per-file `killed / survived / unread` table and clustered `file:line` survivors. |
+| `bun-mutate report [jsonl...]` | Read the given runs, or every `.bun-mutate/*/results.jsonl` oldest first, at the current tree; print the per-file table and clustered `file:line` survivors. Exits `3` while unanswered survivors, unread mutants or lapsed answers remain. |
 | `--root <dir>` | Repository root (default: current working directory). |
 | `--diff [ref]` | Restrict mutants to lines changed since `<ref>`. |
 | `--out <jsonl>` / `--out-dir <dir>` | Resume-safe JSONL output (`results.jsonl`, `report.md`, `survivors.ids.txt`). |
@@ -100,6 +102,8 @@ Treat a mutation sweep as both a **production and test simplification pass**, no
 
 A survivor is pinned by a test edit, which a `--diff` run never revisits, since `--diff` mutates changed source lines only. Mutant IDs are byte offsets, so `--only` goes stale as soon as anything above the line moves. `--recheck <results.jsonl>` takes the earlier run's survivors and unread mutants, finds each at the current tree by its recorded source line and operator (nearest its old line), and runs only those, writing fresh results to `.bun-mutate/recheck-<head>/`. Rows whose line was since changed or deleted are counted as gone; a `--diff` against the earlier run's commit mutates their new text. Answered survivors are skipped.
 
+`report` reads runs the same way. Each row anchors to the current mutant with its operator on a line with its text, and rows from several runs layer in the order given: a later verdict replaces an earlier one, and a kill stands until its line changes. So `bun-mutate report` with no arguments answers one question for the whole tree, whatever mix of full runs, diffs and rechecks produced the rows: is anything still open? Results from lines since edited drop out as gone instead of passing as survivors the ledger answers.
+
 ```sh
 bun-mutate diff main                                   # survivors on changed lines
 # delete, simplify, add assertions, answer equivalents ...
@@ -124,7 +128,7 @@ Some survivors are not worth a test. Record each in `answered-survivors.tsv` at 
 - `presentation`: it changes only printed wording or layout;
 - `unit-only`: it sits on a guard worth keeping that no table, property check or end-to-end flow can reach, so only a narrow unit test with stubs could kill it.
 
-The reason must be a sentence a reviewer can check. Answered survivors drop out of the report's clusters, the recheck IDs and the exit code, while the totals still count them. Rows match by source text, so line shifts keep an answer and any edit to the line retires it. A full `run` (no explicit files, no `--diff`) lists answers that no longer match a survivor in a mutated file, so the ledger stays current.
+The reason must be a sentence a reviewer can check. Answered survivors drop out of the report's clusters, the recheck IDs and the exit code, while the totals still count them. Rows match by source text, so line shifts keep an answer and any edit to the line retires it. A `*` label answers every survivor on the line, for a logging or wording line where each operator has the same reason. An answer whose line no longer exists in its file is lapsed: every report lists it, and it fails `report`, `diff` and `--recheck` until the row is deleted. A full `run` (no explicit files, no `--diff`) also lists answers whose line still exists but no longer carries a survivor.
 
 ## Agent Skill
 

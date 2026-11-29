@@ -11,6 +11,7 @@ import {
   discoverSourceFiles,
   discoverSourceRoots,
   discoverTestFiles,
+  mutantsOf,
   resolveDiffRef,
   rowsOf,
   recheckTargets,
@@ -424,7 +425,7 @@ describe("git diff parsing and zero-flag diff-hunk mode", () => {
       writeFileSync(join(dir, "test", "ops.test.ts"), testOf(["  expect(clamp(5)).toBe(5);"]));
       const cli = (...args: string[]) => {
         const res = Bun.spawnSync([process.execPath, CLI, ...args, "--root", dir, "-q"], { stdout: "pipe", stderr: "pipe" });
-        return { code: res.exitCode, err: new TextDecoder().decode(res.stderr) };
+        return { code: res.exitCode, err: new TextDecoder().decode(res.stderr), out: new TextDecoder().decode(res.stdout) };
       };
 
       const staleRow = ["src/ops.ts", "< -> <=", "return x < 0;", "equivalent", "a row whose line is long gone"];
@@ -437,6 +438,11 @@ describe("git diff parsing and zero-flag diff-hunk mode", () => {
       const open = first.filter((row) => verdictOf(row.killed) !== "killed");
       expect(open.map((row) => row.label)).toContain("delete if");
       expect(open.every((row) => row.source === "if (x > 10) return 10;")).toBe(true);
+      const onLine2 = mutantsOf(dir, "src/ops.ts").filter(({ line }) => line === 2).length;
+      expect(cli("list", "src/ops.ts:2").out).toBe(`src/ops.ts\t${String(onLine2)}\n`);
+      const ranged = cli("run", "src/ops.ts:2-2", "--out-dir", join(dir, "r"));
+      expect(rowsOf(join(dir, "r", "results.jsonl")).map(({ line }) => line)).toEqual(Array(onLine2).fill(2));
+      expect(ranged.code).toBe(0);
 
       writeFileSync(join(dir, "src", "ops.ts"), `${["// Caps a value at ten.", ...code].join("\n")}\n`);
       writeFileSync(
@@ -444,12 +450,19 @@ describe("git diff parsing and zero-flag diff-hunk mode", () => {
         testOf(["  expect(clamp(5)).toBe(5);", "  expect(clamp(11)).toBe(10);", "  expect(clamp(10)).toBe(10);"]),
       );
       const rechecked = cli("run", "--recheck", join(dir, "a", "results.jsonl"));
-      expect(rechecked.err).toContain(`recheck: ${String(open.length)} open row(s) found at this tree, 0 on lines since changed`);
+      expect(rechecked.err).toContain(`recheck: ${String(open.length)} open mutant(s) at this tree, 0 earlier on lines since changed`);
       const again = rowsOf(join(dir, ".bun-mutate", "recheck-worktree", "results.jsonl"));
       expect(stale(join(".bun-mutate", "recheck-worktree"))).toBe(false);
       expect(new Set(again.map((row) => row.line))).toEqual(new Set([3]));
       expect(again.filter((row) => verdictOf(row.killed) !== "killed").map((row) => row.label)).toEqual(["> -> >="]);
       expect(rechecked.code).toBe(3);
+      const recheckOut = join(dir, ".bun-mutate", "recheck-worktree", "results.jsonl");
+      const [line3] = again.filter((row) => verdictOf(row.killed) !== "killed").map(({ id }) => id);
+      expect(cli("report", join(dir, "a", "results.jsonl"), recheckOut, "--survivors").out).toBe(`${String(line3)}\n`);
+      expect(cli("report", "--survivors").out).toBe(`${String(line3)}\n`);
+      const lapsed = cli("report", join(dir, "a", "results.jsonl"));
+      expect([lapsed.code, lapsed.out.includes("Lapsed answer, its line is gone")]).toEqual([3, true]);
+      expect(cli("report", join(dir, "a", "results.jsonl"), "--no-fail").code).toBe(0);
 
       // A second recheck starts its default output fresh instead of resuming the first by ID.
       writeFileSync(join(dir, "test", "ops.test.ts"), testOf(["  expect(clamp(5)).toBe(5);"]));
@@ -461,7 +474,7 @@ describe("git diff parsing and zero-flag diff-hunk mode", () => {
       );
       const ids = join(dir, "a", "survivors.ids.txt");
       expect(cli("run", "--recheck", join(dir, "a", "results.jsonl"), "--only", ids).err).toContain(
-        "--recheck takes neither --diff nor --only",
+        "--recheck takes no --diff, --only or line range",
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -488,7 +501,8 @@ describe("git diff parsing and zero-flag diff-hunk mode", () => {
         row("a.ts:73:< -> <=", 2, "< -> <=", undefined, null),
         row("a.ts:999:> -> <", 1, "> -> <", undefined, false),
       ];
-      const answered = new Set(["a.ts  9 -> 10  export const g = (y: number) => y < 9;"]);
+      const answer = { file: "a.ts", label: "9 -> 10", source: "export const g = (y: number) => y < 9;" };
+      const answered = new Map([["a.ts  9 -> 10  export const g = (y: number) => y < 9;", answer]]);
       const found = recheckTargets(dir, rows, answered);
       expect([found.anchored, found.gone]).toEqual([2, 2]);
       expect(found.targets.get("a.ts")?.toSorted()).toEqual(["a.ts:34:> -> >=", "a.ts:73:< -> <="]);

@@ -1,8 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { gitRaw } from "./git.ts";
 import { mutantsOf } from "./mutants.ts";
-import type { ResultRow, VerdictKind, VerdictMap } from "./types.ts";
+import type { Mutant, ResultRow, VerdictKind, VerdictMap } from "./types.ts";
 
 export function verdictOf(killed: Readonly<VerdictMap>): VerdictKind {
   const verdicts = Object.values(killed);
@@ -28,6 +27,58 @@ export function rowsOf(path: string): ResultRow[] {
     .map((line) => JSON.parse(line) as ResultRow);
 }
 
+const keyOf = (file: string, label: string, source: string) => `${file}  ${label}  ${source}`;
+
+export interface TreeReading {
+  /** One row per mutant of the current tree that some earlier row anchors to, sorted by file and line. */
+  readonly rows: ResultRow[];
+  /** Earlier mutants whose file, line text or operator no longer exists at the current tree. */
+  readonly gone: number;
+}
+
+/**
+ * Reads rows from any number of runs at the current tree. A row anchors to every current mutant
+ * with its label on a line whose trimmed text matches the row's, nearest its old line first (rows
+ * written before `source` was recorded anchor by ID alone), so line shifts keep it and any edit to
+ * its line retires it. Rows that anchor to one mutant merge suite by suite in the order given: a
+ * later verdict replaces an earlier one, except that a kill stands until its line changes.
+ */
+export function readAtTree(root: string, rows: readonly ResultRow[]): TreeReading {
+  const current = new Map<string, readonly Mutant[]>();
+  const merged = new Map<string, ResultRow>();
+  const gone = new Set<string>();
+  for (const row of rows) {
+    if (!current.has(row.file)) {
+      current.set(row.file, existsSync(join(root, row.file)) ? mutantsOf(root, row.file) : []);
+    }
+    const same = (current.get(row.file) ?? []).filter(
+      (mutant) =>
+        mutant.label === row.label && (row.source === undefined ? mutant.id === row.id : mutant.source === row.source),
+    );
+    const nearest = Math.min(...same.map((mutant) => Math.abs(mutant.line - row.line)));
+    const at = same.filter((mutant) => Math.abs(mutant.line - row.line) === nearest);
+    if (at.length === 0) gone.add(`${keyOf(row.file, row.label, row.source ?? row.id)}  ${String(row.line)}`);
+    for (const mutant of at) {
+      const prior = merged.get(mutant.id);
+      const killed: VerdictMap = { ...prior?.killed };
+      for (const [suite, kill] of Object.entries(row.killed)) if (killed[suite] !== true) killed[suite] = kill;
+      const reach = [prior?.reached, row.reached].filter((one) => one !== undefined);
+      const { id, file, line, label, source } = mutant;
+      merged.set(id, {
+        id,
+        file,
+        line,
+        label,
+        killed,
+        source,
+        ...(reach.length === 0 ? {} : { reached: [...new Set(reach.flat())] }),
+      });
+    }
+  }
+  const sorted = [...merged.values()].toSorted((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  return { rows: sorted, gone: gone.size };
+}
+
 export interface SurvivorEntry {
   readonly id: string;
   readonly file: string;
@@ -40,17 +91,27 @@ export interface SurvivorEntry {
 
 export const ANSWER_KINDS: ReadonlySet<string> = new Set(["equivalent", "presentation", "unit-only"]);
 
+export interface Answer {
+  readonly file: string;
+  /** The mutation operator, or `*` for every survivor on the line. */
+  readonly label: string;
+  readonly source: string;
+}
+
+/** Answers keyed by `file  label  source`. */
+export type Answers = ReadonlyMap<string, Answer>;
+
 /**
  * Reads a ledger of answered survivors: one tab-separated row per answer with columns `path`,
- * `label`, `source` (the trimmed source line), `kind` and `reason`, under an optional header row.
- * An `equivalent` survivor changes nothing observable, a `presentation` one changes only printed
- * wording, and a `unit-only` one sits on a guard no table, property check or end-to-end flow can
- * reach. Editing the line retires its answer, since the source no longer matches.
+ * `label` (or `*` for every survivor on the line), `source` (the trimmed source line), `kind` and
+ * `reason`, under an optional header row. An `equivalent` survivor changes nothing observable, a
+ * `presentation` one changes only printed wording, and a `unit-only` one sits on a guard no table,
+ * property check or end-to-end flow can reach. Editing the line retires its answer.
  */
-export function readAnswers(path: string | null): ReadonlySet<string> {
-  if (path === null || !existsSync(path)) return new Set();
+export function readAnswers(path: string | null): Answers {
+  if (path === null || !existsSync(path)) return new Map();
   const rows = readFileSync(path, "utf8").split("\n").filter(Boolean);
-  return new Set(
+  return new Map(
     rows
       .filter((row, at) => !(at === 0 && row.startsWith("path\t")))
       .map((row) => {
@@ -60,9 +121,24 @@ export function readAnswers(path: string | null): ReadonlySet<string> {
             `${path}: "${row}" needs a kind (${[...ANSWER_KINDS].join(", ")}) and a reason a reviewer can check`,
           );
         }
-        return `${file}  ${label}  ${source}`;
+        return [keyOf(file, label, source), { file, label, source }] as const;
       }),
   );
+}
+
+export const isAnswered = (answers: Answers, { file, label, source }: Answer): boolean =>
+  answers.has(keyOf(file, label, source)) || answers.has(keyOf(file, "*", source));
+
+/** Answers whose line no longer exists in their file: each answers nothing and wants deleting. */
+export function lapsedAnswers(root: string, answers: Answers): string[] {
+  const lines = new Map<string, ReadonlySet<string>>();
+  return [...answers].flatMap(([key, { file, source }]) => {
+    if (!lines.has(file)) {
+      const full = join(root, file);
+      lines.set(file, new Set(existsSync(full) ? readFileSync(full, "utf8").split("\n").map((one) => one.trim()) : []));
+    }
+    return lines.get(file)?.has(source) === true ? [] : [key];
+  });
 }
 
 export const survivorLineCount = (entries: readonly SurvivorEntry[]): number =>
@@ -78,41 +154,11 @@ export function routeOf(reached: readonly string[]): string {
   return `ran under ${named.join(", ")}${more}: assert it through one of these tests, or answer it`;
 }
 
-export function survivorEntries(
-  root: string,
-  rows: readonly ResultRow[],
-  commit: string | null = null,
-): SurvivorEntry[] {
-  const sources = new Map<string, string[]>();
+export function survivorEntries(rows: readonly ResultRow[]): SurvivorEntry[] {
   return rows.flatMap((row) => {
     if (verdictOf(row.killed) !== "survived") return [];
-    if (!sources.has(row.file)) {
-      let text: string | null = null;
-      if (commit !== null) text = gitRaw(root, "show", `${commit}:${row.file}`);
-      if (text === null) {
-        const full = join(root, row.file);
-        text = existsSync(full) ? readFileSync(full, "utf8") : "";
-      }
-      sources.set(row.file, text.split("\n"));
-    }
-    const source = row.source ?? sources.get(row.file)?.[row.line - 1]?.trim() ?? "";
-    const key = `${row.file}  ${row.label}  ${source}`;
-    const reached = row.reached ?? null;
-    return [{ id: row.id, file: row.file, line: row.line, label: row.label, source, key, reached }];
-  });
-}
-
-export function freshSurvivors(
-  now: readonly SurvivorEntry[],
-  before: readonly SurvivorEntry[],
-): SurvivorEntry[] {
-  const beforeCounts = new Map<string, number>();
-  for (const { key } of before) beforeCounts.set(key, (beforeCounts.get(key) ?? 0) + 1);
-  const seen = new Map<string, number>();
-  return now.filter((entry) => {
-    const prior = seen.get(entry.key) ?? 0;
-    seen.set(entry.key, prior + 1);
-    return prior >= (beforeCounts.get(entry.key) ?? 0);
+    const { id, file, line, label, source = "" } = row;
+    return [{ id, file, line, label, source, key: keyOf(file, label, source), reached: row.reached ?? null }];
   });
 }
 
@@ -140,17 +186,13 @@ export function formatSurvivorClusters(entries: readonly SurvivorEntry[]): strin
 const suitesInGroup = (group: readonly ResultRow[]): string =>
   [...new Set(group.flatMap((row) => Object.keys(row.killed)))].join(", ");
 
-export function formatReportTable(rows: readonly ResultRow[], oldSuite: string | null = null): string {
-  const columns = oldSuite === null ? ["killed", "survived", "unread"] : ["ON", "O-", "-N", "--", "unread"];
-  const header = oldSuite === null ? ["file", ...columns, "score", "suites"] : ["file", ...columns];
-  const lines = [header.join("  ")];
+/** Tabulates rows against a baseline suite: killed by it and by newer suites (`ON`), by it alone, and so on. */
+export function formatReportTable(rows: readonly ResultRow[], oldSuite: string): string {
+  const columns = ["ON", "O-", "-N", "--", "unread"];
+  const lines = [["file", ...columns].join("  ")];
   for (const [file, group] of Map.groupBy(rows, (row) => row.file)) {
-    const counts = columns.map((kind) => group.filter((row) => classifyRow(row, oldSuite) === kind).length);
-    const tail =
-      oldSuite === null
-        ? [formatScore(counts[0] ?? 0, counts[1] ?? 0), suitesInGroup(group)]
-        : [];
-    lines.push([file, ...counts.map(String), ...tail].join("  "));
+    const counts = columns.map((kind) => String(group.filter((row) => classifyRow(row, oldSuite) === kind).length));
+    lines.push([file, ...counts].join("  "));
   }
   return lines.join("\n");
 }
@@ -181,66 +223,70 @@ export function formatScore(killed: number, survived: number): string {
   return pct === null ? "n/a" : `${pct.toFixed(1)}%`;
 }
 
+export interface MarkdownReport {
+  readonly markdown: string;
+  readonly killed: number;
+  readonly survived: number;
+  /** Unanswered survivors at the current tree. */
+  readonly open: number;
+  readonly unread: number;
+  readonly score: number | null;
+  readonly clusters: readonly string[];
+  /** Current IDs of the unanswered survivors and unread mutants, for `--only`. */
+  readonly recheckIds: readonly string[];
+  /** Answers no survivor of a fully mutated file matches any more (listed with `listStale`). */
+  readonly stale: readonly string[];
+  /** Answers whose line no longer exists in their file. */
+  readonly lapsed: readonly string[];
+  /** Earlier mutants whose line has since changed or gone. */
+  readonly gone: number;
+}
+
+/** Reads rows from any number of runs at the current tree (`readAtTree`) and reports what remains open. */
 export function buildMarkdownReport(opts: {
   readonly root: string;
   readonly heading: string;
   readonly rows: readonly ResultRow[];
   readonly untested?: readonly (readonly [string, number])[];
   readonly idsFile?: string | null;
-  readonly answered?: ReadonlySet<string>;
+  readonly answered?: Answers;
   readonly listStale?: boolean;
-}): {
-  readonly markdown: string;
-  readonly killed: number;
-  readonly survived: number;
-  readonly open: number;
-  readonly unread: number;
-  readonly score: number | null;
-  readonly clusters: readonly string[];
-  readonly recheckIds: readonly string[];
-  readonly stale: readonly string[];
-} {
-  const answered = opts.answered ?? new Set<string>();
-  const all = survivorEntries(opts.root, opts.rows);
-  const entries = all.filter(({ key }) => !answered.has(key));
-  const answeredIds = new Set(all.filter(({ key }) => answered.has(key)).map(({ id }) => id));
-  const live = new Set(all.map(({ key }) => key));
-  const mutated = new Set(opts.rows.map(({ file }) => file));
+}): MarkdownReport {
+  const answered = opts.answered ?? new Map<string, Answer>();
+  const { rows, gone } = readAtTree(opts.root, opts.rows);
+  const all = survivorEntries(rows);
+  const entries = all.filter((entry) => !isAnswered(answered, entry));
+  const openIds = new Set(entries.map(({ id }) => id));
+  const recheckIds = rows.flatMap(({ id, killed }) => (openIds.has(id) || verdictOf(killed) === "unread" ? [id] : []));
+  const mutated = new Set(rows.map(({ file }) => file));
+  const live = new Set(all.flatMap(({ file, label, source }) => [keyOf(file, label, source), keyOf(file, "*", source)]));
   const stale =
     opts.listStale === true
-      ? [...answered].filter((key) => mutated.has(key.split("  ")[0] ?? "") && !live.has(key))
+      ? [...answered].flatMap(([key, { file }]) => (mutated.has(file) && !live.has(key) ? [key] : []))
       : [];
+  const lapsed = lapsedAnswers(opts.root, answered);
   const clusters = formatSurvivorClusters(entries);
-  const recheckIds = recheckIdsOf(opts.rows).filter((id) => !answeredIds.has(id));
+  const counts = (group: readonly ResultRow[]) =>
+    (["killed", "survived", "unread"] as const).map((kind) => group.filter((row) => verdictOf(row.killed) === kind).length);
   const lines = [
     opts.heading,
     "",
     "| file | killed | survived | unread | score | suites |",
     "| --- | --- | --- | --- | --- | --- |",
   ];
-  for (const [file, group] of Map.groupBy(opts.rows, (row) => row.file)) {
-    const k = group.filter((row) => verdictOf(row.killed) === "killed").length;
-    const s = group.filter((row) => verdictOf(row.killed) === "survived").length;
-    const u = group.filter((row) => verdictOf(row.killed) === "unread").length;
-    lines.push(
-      `| \`${file}\` | ${String(k)} | ${String(s)} | ${String(u)} | ${formatScore(k, s)} | ${suitesInGroup(group)} |`,
-    );
+  for (const [file, group] of Map.groupBy(rows, (row) => row.file)) {
+    const [k = 0, s = 0, u = 0] = counts(group);
+    lines.push(`| \`${file}\` | ${String(k)} | ${String(s)} | ${String(u)} | ${formatScore(k, s)} | ${suitesInGroup(group)} |`);
   }
-  const killed = opts.rows.filter((row) => verdictOf(row.killed) === "killed").length;
-  const survived = opts.rows.filter((row) => verdictOf(row.killed) === "survived").length;
-  const unread = opts.rows.filter((row) => verdictOf(row.killed) === "unread").length;
-  const score = mutationScore(killed, survived);
+  const [killed = 0, survived = 0, unread = 0] = counts(rows);
   lines.push("");
-  if (opts.untested !== undefined) {
-    for (const [file, count] of opts.untested) {
-      lines.push(`No nearby test: \`${file}\` (${String(count)} mutants)`);
-    }
-  }
-  const open = entries.length;
+  for (const [file, n] of opts.untested ?? []) lines.push(`No nearby test: \`${file}\` (${String(n)} mutants)`);
   lines.push(
-    `Totals: ${String(opts.rows.length)} mutants (${String(killed)} killed, ${String(survived)} survived, ${String(open)} unanswered across ${String(survivorLineCount(entries))} line(s), ${String(unread)} unread, score ${formatScore(killed, survived)})`,
+    `Totals: ${String(rows.length)} mutants (${String(killed)} killed, ${String(survived)} survived, ${String(entries.length)} unanswered across ${String(survivorLineCount(entries))} line(s), ${String(unread)} unread, score ${formatScore(killed, survived)})`,
   );
-  if (answeredIds.size > 0) lines.push(`Answered in the ledger: ${String(answeredIds.size)}`);
+  if (all.length > entries.length) lines.push(`Answered in the ledger: ${String(all.length - entries.length)}`);
+  if (gone > 0) lines.push(`Gone: ${String(gone)} earlier mutant(s) on lines since changed or removed`);
+  for (const key of lapsed) lines.push(`Lapsed answer, its line is gone (delete the row): \`${key}\``);
   for (const key of stale) lines.push(`Stale answer, no such survivor now (delete the row): \`${key}\``);
   if (opts.idsFile !== null && opts.idsFile !== undefined && recheckIds.length > 0) {
     lines.push(`Recheck IDs (\`bun-mutate run --only\`): \`${opts.idsFile}\``);
@@ -250,62 +296,37 @@ export function buildMarkdownReport(opts: {
     markdown: `${lines.join("\n")}\n`,
     killed,
     survived,
-    open,
+    open: entries.length,
     unread,
-    score,
+    score: mutationScore(killed, survived),
     clusters,
     recheckIds,
     stale,
+    lapsed,
+    gone,
   };
 }
 
 export interface Recheck {
   /** Mutant IDs at the current tree, by file, that carry an earlier run's open rows. */
   readonly targets: Map<string, string[]>;
-  /** Open rows whose file, line text or operator no longer exists at the current tree. */
+  /** Earlier mutants whose file, line text or operator no longer exists at the current tree. */
   readonly gone: number;
-  /** Open rows re-anchored to at least one current mutant. */
+  /** Open mutants of the current tree. */
   readonly anchored: number;
 }
 
 /**
- * Finds an earlier run's survivors and unread mutants at the current tree, so tests added since can
- * be checked without a full run. A row anchors to every current mutant with its label on a line whose
- * trimmed text matches the row's, nearest its old line first; rows written before `source` was
- * recorded anchor by ID alone. Answered survivors are left out.
+ * Finds an earlier run's unanswered survivors and unread mutants at the current tree
+ * (`readAtTree`), so tests added since can be checked without a full run.
  */
-export function recheckTargets(
-  root: string,
-  rows: readonly ResultRow[],
-  answered: ReadonlySet<string> = new Set(),
-): Recheck {
-  const targets = new Map<string, string[]>();
-  const current = new Map<string, ReturnType<typeof mutantsOf>>();
-  const latest = new Map<string, ResultRow>();
-  for (const row of rows) latest.set(row.id, row);
-  let gone = 0;
-  let anchored = 0;
-  for (const row of latest.values()) {
+export function recheckTargets(root: string, rows: readonly ResultRow[], answered: Answers = new Map()): Recheck {
+  const reading = readAtTree(root, rows);
+  const open = reading.rows.filter((row) => {
     const verdict = verdictOf(row.killed);
-    if (verdict === "killed") continue;
-    if (verdict === "survived" && answered.has(`${row.file}  ${row.label}  ${row.source ?? ""}`)) continue;
-    if (!current.has(row.file)) {
-      current.set(row.file, existsSync(join(root, row.file)) ? mutantsOf(root, row.file) : []);
-    }
-    const same = (current.get(row.file) ?? []).filter(
-      (mutant) =>
-        mutant.label === row.label && (row.source === undefined ? mutant.id === row.id : mutant.source === row.source),
-    );
-    const nearest = Math.min(...same.map((mutant) => Math.abs(mutant.line - row.line)));
-    const ids = same.filter((mutant) => Math.abs(mutant.line - row.line) === nearest).map(({ id }) => id);
-    if (ids.length === 0) {
-      gone += 1;
-      continue;
-    }
-    anchored += 1;
-    const list = targets.get(row.file) ?? [];
-    for (const id of ids) if (!list.includes(id)) list.push(id);
-    targets.set(row.file, list);
-  }
-  return { targets, gone, anchored };
+    return verdict === "unread" || (verdict === "survived" && !isAnswered(answered, { ...row, source: row.source ?? "" }));
+  });
+  const targets = new Map<string, string[]>();
+  for (const { file, id } of open) targets.set(file, [...(targets.get(file) ?? []), id]);
+  return { targets, gone: reading.gone, anchored: open.length };
 }

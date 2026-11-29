@@ -14,7 +14,7 @@ Fast, zero-config mutation testing for Bun and TypeScript. Treat every mutation 
 bun-mutate diff [base]
 
 # Mutate explicit files or the whole discovered repository
-bun-mutate run [files...]
+bun-mutate run [files...]          # a file may name lines: src/a.ts:40-60
 
 # Preview mutant counts without running tests
 bun-mutate list [--diff [base]] [files...]
@@ -22,8 +22,8 @@ bun-mutate list [--diff [base]] [files...]
 # Re-run an earlier run's open survivors and unread mutants after edits, re-anchored by source line
 bun-mutate run --recheck .bun-mutate/<run>/results.jsonl
 
-# Summarise recorded JSONL rows (solo or comparative against --old <suite>)
-bun-mutate report <results.jsonl...> [--old <suite>] [--survivors]
+# Read every run so far (or the named ones) at the current tree; exits 3 while anything is open
+bun-mutate report [results.jsonl...] [--old <suite>] [--survivors]
 ```
 
 Key flags:
@@ -64,7 +64,7 @@ Never chase raw survivor counts by adding isolated unit tests with synthetic stu
 
    Columns:
    - `path`: repository-relative file path.
-   - `label`: exact mutation operator printed by `report.md` (e.g. `delete if`, `< -> <=`, `0 -> 1`, `swap ?:`).
+   - `label`: exact mutation operator printed by `report.md` (e.g. `delete if`, `< -> <=`, `0 -> 1`, `swap ?:`), or `*` for every survivor on the line when each has the same reason.
    - `source`: trimmed source line text as printed in `report.md`.
    - `kind`: one of `equivalent`, `presentation`, or `unit-only`.
    - `reason`: a concrete sentence (at least three words) a reviewer can verify; for `unit-only`, state why no table, property check, or end-to-end flow reaches the line.
@@ -73,11 +73,13 @@ Never chase raw survivor counts by adding isolated unit tests with synthetic stu
    - Rows missing a valid `kind` or checkable `reason` fail immediately.
    - Answered survivors drop out of `report.md` clusters, `survivors.ids.txt`, and exit code `3`, while totals still report them.
    - Matching uses trimmed `source` text, so line-number shifts keep answers valid and any edit to the line automatically retires its answer for re-triage.
-   - A full `bun-mutate run` (no explicit files, no `--diff`) lists stale answers that no longer match a live survivor so you can delete them.
+   - A row whose line no longer exists in its file is lapsed: every report lists it and it fails `report`, `diff` and `--recheck` until you delete it.
+   - A full `bun-mutate run` (no explicit files, no `--diff`) also lists stale answers whose line exists but no longer carries a survivor.
    - Add `answered-survivors.tsv merge=union` to `.gitattributes` so parallel branches appending ledger rows merge without conflicts.
 
 4. **Prove every fix against the oracle (watch for mutation rot).**
-   - Mutant IDs encode `<file>:<byteOffset>:<label>`. Editing code above a survivor shifts byte offsets so an old `survivors.ids.txt` may match nothing (`bun-mutate` prints a `stale --only IDs` warning on `stderr`). Never treat `0 mutants run` as proof a fix worked.
+   - Mutant IDs encode `<file>:<byteOffset>:<label>`. Editing code above a survivor shifts byte offsets so an old `survivors.ids.txt` may match nothing (`bun-mutate` prints a `stale --only IDs` warning on `stderr`). Never treat `0 mutants run` as proof a fix worked. To rerun a region after edits, name its lines (`bun-mutate run src/a.ts:40-60`) rather than saved IDs.
+   - `bun-mutate report` with no arguments reads every run under `.bun-mutate/` at the current tree, layering full runs, diffs and rechecks (a kill stands until its line changes), and exits `0` only when nothing is open: use it as the closing gate.
    - Confirm with `bun-mutate run --recheck <out-dir>/results.jsonl`: it finds each open row at the current tree by its recorded source line and operator, so line shifts don't lose it, and every targeted line must flip from `survived` to `killed` with `0 unread`. A `--diff` run alone never revisits a survivor you pinned by editing a test, because the source line did not change. Rows the recheck reports as gone sit on edited lines; mutate their new text with `bun-mutate diff <earlier commit>`. A mutant that still survives on a line you edited a test for proves the test is inert — fix the fixture or delete the test.
    - Re-run your full project typecheck and test suite after the final edit.
 

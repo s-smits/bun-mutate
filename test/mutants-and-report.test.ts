@@ -7,7 +7,7 @@ import {
   classifyRow,
   formatReportTable,
   formatSurvivorClusters,
-  freshSurvivors,
+  lapsedAnswers,
   mutantsFromSource,
   readAnswers,
   recheckIdsOf,
@@ -95,15 +95,16 @@ describe("verdictOf and reporting", () => {
     try {
       const src = ["export function f(x: number) {", "  return x > 0 && x < 10;", "}"].join("\n");
       writeFileSync(join(dir, "a.ts"), src);
+      const source = "return x > 0 && x < 10;";
       const rows: ResultRow[] = [
-        { id: "a.ts:38:> -> >=", file: "a.ts", line: 2, label: "> -> >=", killed: { u: false } },
-        { id: "a.ts:43:&& -> ||", file: "a.ts", line: 2, label: "&& -> ||", killed: { u: false } },
-        { id: "a.ts:48:< -> <=", file: "a.ts", line: 2, label: "< -> <=", killed: { u: false } },
-        { id: "a.ts:50:10 -> 11", file: "a.ts", line: 2, label: "10 -> 11", killed: { u: true } },
-        { id: "a.ts:40:0 -> 1", file: "a.ts", line: 2, label: "0 -> 1", killed: { u: false, v: null } },
+        { id: "a.ts:38:> -> >=", file: "a.ts", line: 2, label: "> -> >=", killed: { u: false }, source },
+        { id: "a.ts:43:&& -> ||", file: "a.ts", line: 2, label: "&& -> ||", killed: { u: false }, source },
+        { id: "a.ts:48:< -> <=", file: "a.ts", line: 2, label: "< -> <=", killed: { u: false }, source },
+        { id: "a.ts:50:10 -> 11", file: "a.ts", line: 2, label: "10 -> 11", killed: { u: true }, source },
+        { id: "a.ts:40:0 -> 1", file: "a.ts", line: 2, label: "0 -> 1", killed: { u: false, v: null }, source },
       ];
 
-      const entries = survivorEntries(dir, rows);
+      const entries = survivorEntries(rows);
       expect(entries).toHaveLength(3);
 
       const clusters = formatSurvivorClusters(entries);
@@ -111,8 +112,6 @@ describe("verdictOf and reporting", () => {
         "- `a.ts:2  [3: > -> >=, && -> ||, < -> <=]  return x > 0 && x < 10;`",
       ]);
 
-      const fresh = freshSurvivors(entries, entries.slice(0, 1));
-      expect(fresh.map((e) => e.label)).toEqual(["&& -> ||", "< -> <="]);
 
       const ids = recheckIdsOf(rows);
       expect(ids).toEqual([
@@ -126,9 +125,7 @@ describe("verdictOf and reporting", () => {
       expect(writeSurvivorsFile(idsPath, ids)).toBe(true);
       expect(readFileSync(idsPath, "utf8").trim().split("\n")).toEqual(ids);
 
-      const table = formatReportTable(rows);
-      expect(table).toContain("file  killed  survived  unread  score  suites");
-      expect(table).toContain("a.ts  1  3  1  25.0%  u, v");
+      expect(formatReportTable(rows, "u").split("\n")).toEqual(["file  ON  O-  -N  --  unread", "a.ts  0  1  0  3  1"]);
 
       const md = buildMarkdownReport({ root: dir, heading: "# Test", rows, idsFile: idsPath });
       expect(md.killed).toBe(1);
@@ -136,6 +133,19 @@ describe("verdictOf and reporting", () => {
       expect(md.unread).toBe(1);
       expect(md.markdown).toContain("| `a.ts` | 1 | 3 | 1 | 25.0% | u, v |");
       expect(md.markdown).toContain(idsPath);
+      expect(md.recheckIds).toEqual(["a.ts:42:> -> >=", "a.ts:46:&& -> ||", "a.ts:51:< -> <=", "a.ts:44:0 -> 1"]);
+
+      // A later run over the same tree layers on: its kill stands, and its verdicts replace earlier ones.
+      const later: ResultRow[] = [
+        { id: "a.ts:46:&& -> ||", file: "a.ts", line: 2, label: "&& -> ||", killed: { w: true }, source },
+        { id: "a.ts:44:0 -> 1", file: "a.ts", line: 2, label: "0 -> 1", killed: { v: false }, source },
+        { id: "a.ts:53:10 -> 11", file: "a.ts", line: 2, label: "10 -> 11", killed: { u: false }, source },
+      ];
+      const layered = buildMarkdownReport({ root: dir, heading: "# Test", rows: [...rows, ...later] });
+      expect([layered.killed, layered.survived, layered.unread, layered.gone]).toEqual([2, 3, 0, 0]);
+      writeFileSync(join(dir, "a.ts"), `// Bounds.\n${src.replace("x < 10", "x < 11")}`);
+      const edited = buildMarkdownReport({ root: dir, heading: "# Test", rows: [...rows, ...later] });
+      expect([edited.killed + edited.survived + edited.unread, edited.gone]).toEqual([0, 5]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -146,10 +156,11 @@ describe("verdictOf and reporting", () => {
     try {
       const src = ["export function f(x: number) {", "  if (x < 0) return 0;", "  return x > 1 ? x : 1;", "}"];
       writeFileSync(join(dir, "a.ts"), src.join("\n"));
+      const [guard, tail] = ["if (x < 0) return 0;", "return x > 1 ? x : 1;"];
       const rows: ResultRow[] = [
-        { id: "a.ts:40:< -> <=", file: "a.ts", line: 2, label: "< -> <=", killed: { u: false, v: false }, reached: ["u"] },
-        { id: "a.ts:60:> -> >=", file: "a.ts", line: 3, label: "> -> >=", killed: { u: false, v: false }, reached: [] },
-        { id: "a.ts:50:delete if", file: "a.ts", line: 2, label: "delete if", killed: { u: false, v: false }, reached: ["u"] },
+        { id: "a.ts:40:< -> <=", file: "a.ts", line: 2, label: "< -> <=", killed: { u: false, v: false }, reached: ["u"], source: guard },
+        { id: "a.ts:60:> -> >=", file: "a.ts", line: 3, label: "> -> >=", killed: { u: false, v: false }, reached: [], source: tail },
+        { id: "a.ts:50:delete if", file: "a.ts", line: 2, label: "delete if", killed: { u: false, v: false }, reached: ["u"], source: guard },
       ];
       const ledger = join(dir, "answered-survivors.tsv");
       const answer = (label: string, source: string, kind: string) =>
@@ -172,8 +183,14 @@ describe("verdictOf and reporting", () => {
         listStale: true,
       });
       expect([md.survived, md.open]).toEqual([3, 2]);
-      expect(md.recheckIds).toEqual(["a.ts:60:> -> >=", "a.ts:50:delete if"]);
+      expect(md.recheckIds).toEqual(["a.ts:33:delete if", "a.ts:65:> -> >="]);
       expect(md.stale).toEqual(["a.ts  > -> >=  return x > 2 ? x : 1;"]);
+      expect(md.lapsed).toEqual(["a.ts  > -> >=  return x > 2 ? x : 1;"]);
+      expect(md.markdown).toContain("Lapsed answer, its line is gone (delete the row): `a.ts  > -> >=  return x > 2 ? x : 1;`");
+
+      writeFileSync(ledger, `${answer("*", guard, "equivalent")}\n`);
+      const wild = buildMarkdownReport({ root: dir, heading: "# Test", rows, answered: readAnswers(ledger) });
+      expect([wild.open, wild.recheckIds, wild.lapsed]).toEqual([1, ["a.ts:65:> -> >="], []]);
       expect(md.clusters).toEqual([
         "- `a.ts:2  [1: delete if]  if (x < 0) return 0;`",
         "  ran under `u`: assert it through one of these tests, or answer it",
@@ -181,7 +198,7 @@ describe("verdictOf and reporting", () => {
         "  no suite reaches its line: delete it, or reach it through an end-to-end entry point",
       ]);
       expect(routeOf(["a", "b", "c", "d"])).toStartWith("ran under `a`, `b`, `c` and 1 more:");
-      expect(formatSurvivorClusters(survivorEntries(dir, rows.map(({ reached: _, ...row }) => row)))).toHaveLength(2);
+      expect(formatSurvivorClusters(survivorEntries(rows.map(({ reached: _, ...row }) => row)))).toHaveLength(2);
 
       for (const kind of ["fine", "presentation"]) {
         const bad = join(dir, `${kind}.tsv`);
@@ -232,6 +249,6 @@ describe("verdictOf and reporting", () => {
     expect(claudeSkill).toBe(agentsSkill);
     expect(agentsSkill).toContain("name: bun-mutate");
     expect(agentsSkill).toContain("answered-survivors.tsv");
-    expect(() => readAnswers(join(repo, "answered-survivors.tsv"))).not.toThrow();
+    expect(lapsedAnswers(repo, readAnswers(join(repo, "answered-survivors.tsv")))).toEqual([]);
   });
 });
