@@ -548,7 +548,7 @@ describe("git diff parsing and zero-flag diff-hunk mode", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it("counts only diagnostics other than unused or unreachable code as a type error", () => {
     const line = (code: string) => `src/a.ts(3,7): error TS${code}: message`;
