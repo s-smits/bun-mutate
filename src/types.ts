@@ -32,10 +32,3 @@ export interface TargetSpec {
   readonly suites: Readonly<Record<string, readonly string[]>>;
   readonly ids?: readonly string[];
 }
-
-export interface BatchPlan {
-  readonly mutant: Mutant;
-  readonly active: readonly string[];
-}
-
-export type KillMode = "stop-at-kill" | "all";

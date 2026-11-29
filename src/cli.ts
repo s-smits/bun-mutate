@@ -8,7 +8,6 @@ import {
   isSourceFile,
   toPosix,
 } from "./discover.ts";
-import { loadCachedDurations } from "./exec.ts";
 import { diffChangedLines, gitMaybe, resolveDiffRef } from "./git.ts";
 import { mutantsOf } from "./mutants.ts";
 import {
@@ -50,11 +49,8 @@ Options:
   -j, --jobs, --concurrency <n>  Parallel worker count (default: min(8, CPU cores))
   --timeout <s>            Per-mutant/suite wall timeout cap in seconds (default: 300)
   --all                    Run every suite even after a kill (default stops at first kill)
-  --no-prune               Disable in-process schemata and LCOV coverage pruning
-  --no-schemata            Disable in-process schemata (run every suite in isolated clones)
+  --no-prune               Run every suite on every mutant, not only suites whose coverage reaches its line
   --no-typecheck           Leave survivors unscreened by tsc (default screens them when tsconfig.json exists)
-  --cov-cache <dir>        Cache baseline suite durations and LCOV coverage
-  --clones <prefix>        Reusable directory prefix for isolated clones
   --depth <n|all>          Import-hop depth for test selection (default: all; 1 = direct importers with transitive fallback)
   --until <ISO|HH:MM>      Stop starting new mutants after deadline
   --old <suite>            (report) Compare a baseline suite against newer suites
@@ -82,8 +78,6 @@ const VALUE_FLAGS = new Set([
   "jobs",
   "concurrency",
   "timeout",
-  "cov-cache",
-  "clones",
   "depth",
   "until",
   "old",
@@ -93,10 +87,7 @@ const VALUE_FLAGS = new Set([
 
 const BOOL_FLAGS = new Set([
   "all",
-  "stop-at-kill",
-  "prune",
   "no-prune",
-  "no-schemata",
   "no-typecheck",
   "survivors",
   "no-fail",
@@ -406,9 +397,7 @@ async function handleRun(
       : rawDepth === "all" || rawDepth === "infinity"
         ? Number.POSITIVE_INFINITY
         : intFlag(flags, "depth") ?? 1;
-  const covCache = strFlag(flags, "cov-cache");
-  const timings = loadCachedDurations(covCache);
-  const index = explicitSuites === null ? buildTestIndex(root, { depth, timings }) : null;
+  const index = explicitSuites === null ? buildTestIndex(root, { depth }) : null;
 
   const specs: TargetSpec[] = [];
   const untested: [string, number][] = [];
@@ -444,8 +433,6 @@ async function handleRun(
     return isDiff && !flags.has("no-fail") ? 3 : 0;
   }
 
-  const prune = !flags.has("no-prune");
-  const schemata = prune && !flags.has("no-schemata");
   const stopAtKill = !flags.has("all");
   const concurrency = intFlag(flags, "jobs", "concurrency");
   const timeoutSeconds = intFlag(flags, "timeout") ?? 300;
@@ -458,10 +445,7 @@ async function handleRun(
     root,
     specs,
     stopAtKill,
-    prune,
-    schemata,
-    covCache,
-    clonesPrefix: strFlag(flags, "clones"),
+    prune: !flags.has("no-prune"),
     concurrency,
     timeoutSeconds,
     deadlineMs,

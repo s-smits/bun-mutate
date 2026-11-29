@@ -1,7 +1,7 @@
 {
   "name": "bun-mutate",
   "version": "0.1.0",
-  "description": "Fast, zero-config mutation testing for Bun and TypeScript with in-process mutant schemata and process-isolated fallback",
+  "description": "Fast, zero-config mutation testing for Bun and TypeScript: one bailing bun test per suite in per-worker clones",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -15,7 +15,6 @@
     "bun",
     "typescript",
     "mutation-testing",
-    "mutant-schemata",
     "testing"
   ],
   "type": "module",
